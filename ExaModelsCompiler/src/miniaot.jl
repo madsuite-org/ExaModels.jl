@@ -160,4 +160,60 @@ end
 
 synchronize() = (init(); check(ccall((:cuCtxSynchronize, libcuda), Cint, ()), :cuCtxSynchronize))
 
+"""
+    copy!(dst, src, n)
+
+Copy `n` elements between device pointers.
+"""
+function copy!(dst::Core.LLVMPtr{T, 1}, src::Core.LLVMPtr{T, 1}, n::Int) where {T}
+    n > 0 && check(
+        ccall(
+            (:cuMemcpyDtoD_v2, libcuda), Cint, (UInt64, UInt64, Csize_t),
+            reinterpret(UInt64, dst), reinterpret(UInt64, src), sizeof(T) * n
+        ), :cuMemcpyDtoD_v2
+    )
+    return nothing
+end
+
+"""
+    offset(p, k)
+
+The device pointer `k` elements past `p`.
+"""
+offset(p::Core.LLVMPtr{T, 1}, k::Int) where {T} = reinterpret(Core.LLVMPtr{T, 1}, reinterpret(UInt64, p) + UInt64(sizeof(T) * k))
+
+"""
+    Seg(dst, a, b = Int[], c = Float64[])
+
+An index program `y[dst[k]] += term(k)` on the device, its entries grouped by
+destination: segment `s` adds the entries `ptr[s]:(ptr[s + 1] - 1)` into `y[dstu[s]]`,
+so one thread per destination needs no atomics.
+"""
+struct Seg
+    dstu::Buffer{Int}
+    ptr::Buffer{Int}
+    a::Buffer{Int}
+    b::Buffer{Int}
+    c::Buffer{Float64}
+    ns::Int
+    ne::Int
+end
+function Seg(dst::Vector{Int}, a::Vector{Int}, b::Vector{Int} = Int[], c::Vector{Float64} = Float64[])
+    p = sortperm(dst)
+    dstu = Int[]
+    ptr = Int[1]
+    for k in eachindex(p)
+        d = dst[p[k]]
+        if k == 1 || d != dst[p[k - 1]]
+            push!(dstu, d)
+            push!(ptr, ptr[end])
+        end
+        ptr[end] += 1
+    end
+    return Seg(
+        Buffer(dstu), Buffer(ptr), Buffer(a[p]), Buffer(isempty(b) ? b : b[p]),
+        Buffer(isempty(c) ? c : c[p]), length(dstu), length(dst),
+    )
+end
+
 end # module MiniAOT

@@ -331,7 +331,7 @@ compiling.
 device-pointer callbacks `P_obj_d`, `P_grad_d`, `P_cons_d`, `P_jac_d`, `P_hess_d`. The
 kernels are compiled to PTX here and take the problem size as an argument; at run time
 the library needs only the NVIDIA driver. The CPU entry points are unchanged. Models
-with buffered subexpressions are refused.
+with buffered subexpressions are evaluated on the device too.
 
 ## Several models in one library
 

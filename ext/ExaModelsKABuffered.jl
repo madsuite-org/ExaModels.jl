@@ -57,20 +57,7 @@ end
 
 _seg_isempty(s) = isempty(s.dstu)
 
-function _segment_perm(dst::Vector{Int})
-    p = sortperm(dst)
-    d = dst[p]
-    dstu = Int[]
-    ptr = Int[1]
-    for k in eachindex(d)
-        if k == 1 || d[k] != d[k - 1]
-            push!(dstu, d[k])
-            push!(ptr, ptr[end])
-        end
-        ptr[end] += 1
-    end
-    return p, dstu, ptr
-end
+_segment_perm(dst::Vector{Int}) = ExaModels.segment_by_dst(dst)
 
 _dev(x0, v::Vector{Int}) = copyto!(similar(x0, Int, length(v)), v)
 _dev(x0, v::Vector{T}) where {T <: AbstractFloat} = copyto!(similar(x0, length(v)), v)
@@ -92,23 +79,8 @@ function _seg_prodc(x0, dst::Vector{Int}, a::Vector{Int}, b::Vector{Int}, c::Vec
     )
 end
 function _seg_rank1(x0, sh)
-    npat = length(sh.pat_ptr) - 1
-    pat = zeros(Int, length(sh.pat_dst))
-    for q in 1:npat
-        pat[sh.pat_ptr[q]:(sh.pat_ptr[q + 1] - 1)] .= q
-    end
+    pat, pslot_ptr, pslot = ExaModels.rank1_tables(sh)
     p, dstu, ptr = _segment_perm(sh.pat_dst)
-    cnt = zeros(Int, npat)
-    for q in sh.rk_pat
-        cnt[q] += 1
-    end
-    pslot_ptr = cumsum(vcat(1, cnt))
-    pslot = zeros(Int, length(sh.rk_pat))
-    fillp = pslot_ptr[1:npat]
-    for (k, q) in pairs(sh.rk_pat)
-        pslot[fillp[q]] = k
-        fillp[q] += 1
-    end
     return SegRank1(
         _dev(x0, dstu), _dev(x0, sh.pat_a[p]), _dev(x0, sh.pat_b[p]),
         _dev(x0, pat[p]), _dev(x0, pslot_ptr), _dev(x0, pslot),
@@ -294,23 +266,6 @@ end
     end
 end
 
-# host-side gradient structure pass (objective comp1 slots → (target, slot))
-function _grad_structure_host!(::Type{T}, objs, gsp) where {T}
-    for obj in objs
-        f = obj.f
-        for k in eachindex(obj.itr)
-            p = obj.itr[k]
-            graph = f.f(
-                p,
-                ExaModels.AdjointNodeSource(ExaModels.NaNSource{T}()),
-                ExaModels.NaNSource{T}(),
-            )
-            ExaModels.grpass(graph, ExaModels._comp1(f, p), gsp, ExaModels.offset1(obj, k), 0, T(NaN))
-        end
-    end
-    return gsp
-end
-
 # ── build-time artifact ───────────────────────────────────────────────────────
 
 struct SubexprKA{T, VT <: AbstractVector{T}, VI}
@@ -364,167 +319,50 @@ function ExaModels.build_subexpr_ka(
     sjac === nothing && return nothing
     x0 = c.x0
     stages_h = ExaModels._host_blocks(c.subexprs)
-    objs_h = ExaModels._host_blocks(c.obj)
-    cons_h = ExaModels._host_blocks(c.cons)
-    ordered = reverse(collect(Any, stages_h))      # oldest first; level l = index
-    nlv = length(ordered)
-    nθ = length(c.θ)
-
-    slotlvl = zeros(Int, nθ)
-    for (i, s) in enumerate(ordered)
-        slotlvl[(s.offset + 1):(s.offset + ExaModels._stage_len(s))] .= i
-    end
-    lvlof(ξ) = ξ > 0 ? 0 : slotlvl[-ξ]
-
-    # ---- host structure passes for the scatter maps ----
-    # gradient slots (objective comp1 space): (target, slot) with -slot markers
-    gsp = fill((0, 0), c.nnzg)
-    _grad_structure_host!(T, objs_h, gsp)
-    gs_dst = Int[]; gs_src = Int[]
-    lo_dst = Int[]; lo_src = Int[]
-    for (t, l) in gsp
-        l == 0 && continue
-        push!(gs_dst, t > 0 ? t : nvar - t)
-        push!(gs_src, l)
-        if t < 0
-            push!(lo_dst, -t)
-            push!(lo_src, l)
-        end
-    end
-    # constraint jacobian slots: markers from the extended structure pass
-    jrows_h = zeros(Int, c.nnzj)
-    jcols_h = zeros(Int, c.nnzj)
-    ExaModels._jac_structure!(T, cons_h, jrows_h, jcols_h)
-    lc_dst = Int[]; lc_src = Int[]
-    for ind in eachindex(jcols_h)
-        if jcols_h[ind] < 0
-            push!(lc_dst, -jcols_h[ind])
-            push!(lc_src, ind)
-        end
-    end
-    # hessian extended structure: dead (-j,-j) slots per source segment
-    nnzh_ext = length(shess.hess_ext)
-    herows = zeros(Int, nnzh_ext)
-    hecols = zeros(Int, nnzh_ext)
-    ExaModels._obj_hess_structure!(T, objs_h, herows, hecols)
-    ExaModels._con_hess_structure!(T, cons_h, herows, hecols)
-    stage_o2_old = reverse(shess.stage_o2)          # oldest-first bases
-    for (si, s) in enumerate(ordered)
-        ExaModels._stage_hess_structure!(T, herows, hecols, s, stage_o2_old[si])
-    end
-    mu_cons_dst = Int[]; mu_cons_src = Int[]
-    mu_stage_dst = [Int[] for _ in 1:nlv]           # by SOURCE stage level
-    for ind in eachindex(herows)
-        r = herows[ind]
-        (r < 0 && r == hecols[ind]) || continue
-        if ind <= c.nnzh
-            push!(mu_cons_dst, -r); push!(mu_cons_src, ind)
-        else
-            si = searchsortedlast(stage_o2_old, ind - 1)
-            push!(mu_stage_dst[si], -r)
-            push!(mu_stage_dst[si], ind)            # interleaved (dst, src)
-        end
-    end
-    mu_stage = Vector{Any}(undef, nlv)
-    for l in 1:nlv
-        v = mu_stage_dst[l]
-        mu_stage[l] = _seg_copy(x0, v[1:2:end], v[2:2:end])
-    end
-
-    # localrow chain programs per SOURCE level: full (gradient) and slot-only (λ);
-    # `localrows` is the table `_build_subexpr_jac` produced for this model
-    gc_dst = [Int[] for _ in 1:nlv]; gc_a = [Int[] for _ in 1:nlv]; gc_b = [Int[] for _ in 1:nlv]
-    lch_dst = [Int[] for _ in 1:nlv]; lch_a = [Int[] for _ in 1:nlv]; lch_b = [Int[] for _ in 1:nlv]
-    for (row, lst) in localrows
-        l = slotlvl[row]
-        for (col, pos) in lst
-            tgt = col > 0 ? col : nvar - col
-            push!(gc_dst[l], tgt); push!(gc_a[l], nvar + row); push!(gc_b[l], pos)
-            if col < 0
-                push!(lch_dst[l], -col); push!(lch_a[l], row); push!(lch_b[l], pos)
-            end
-        end
-    end
-
-    seg_res_copy = [
-        _seg_copy(x0, sjac.res_copy_dst[r], sjac.res_copy_src[r]) for
-            r in sjac.lvl_res_copy
-    ]
-    seg_res_prod = [
-        _seg_prod(x0, sjac.res_prod_dst[r], sjac.res_prod_a[r], sjac.res_prod_b[r])
-            for r in sjac.lvl_res_prod
-    ]
-
-    seg_ccopy = [_seg_copy(x0, shess.ccopy_dst[r], shess.ccopy_src[r]) for r in shess.lvl_ccopy]
-    seg_cmul1 = SegProd[]
-    seg_cmul2 = SegProd[]
-    for (i, r) in enumerate(shess.lvl_cmul)
-        ph = shess.cmul_ph[i]
-        r1 = first(r):(first(r) + ph - 1)
-        r2 = (first(r) + ph):last(r)
-        push!(seg_cmul1, _seg_prod(x0, shess.cmul_dst[r1], shess.cmul_src[r1], shess.cmul_a[r1]))
-        push!(seg_cmul2, _seg_prod(x0, shess.cmul_dst[r2], shess.cmul_src[r2], shess.cmul_a[r2]))
-    end
-    seg_amul = [
-        _seg_prodc(x0, shess.amul_dst[r], shess.amul_src[r], shess.amul_a[r], fill(T(2), length(r)))
-            for r in shess.lvl_amul
-    ]
-    seg_hmul = [
-        _seg_prodc(x0, shess.hmul_dst[r], shess.hmul_src[r], shess.hmul_a[r], shess.hmul_c[r])
-            for r in shess.lvl_hmul
-    ]
-
-    # Symmetric COO product Hv = H·v over the composed Hessian: one term per
-    # stored entry plus the mirrored term for off-diagonal entries.  Destination
-    # segments make each workitem the only writer of its Hv entry.
-    hp_dst = Int[]
-    hp_a = Int[]
-    hp_b = Int[]
-    for k in eachindex(shess.rows, shess.cols)
-        row = shess.rows[k]
-        col = shess.cols[k]
-        push!(hp_dst, row); push!(hp_a, k); push!(hp_b, col)
-        if row != col
-            push!(hp_dst, col); push!(hp_a, k); push!(hp_b, row)
-        end
-    end
-
+    P = ExaModels.subexpr_programs(
+        T, stages_h, ExaModels._host_blocks(c.obj), ExaModels._host_blocks(c.cons),
+        nvar, length(c.θ), c.nnzg, c.nnzj, c.nnzh, sjac, shess, localrows,
+    )
+    cp(q) = _seg_copy(x0, q.dst, q.src)
+    pr(q) = _seg_prod(x0, q.dst, q.a, q.b)
+    prc(q) = _seg_prodc(x0, q.dst, q.a, q.b, q.c)
     VI = typeof(similar(x0, Int, 0))
+    VC = typeof(similar(x0, 0))
     return SubexprKA(
-        Int(nvar),
-        nθ,
-        similar(x0, length(sjac.stage_ext)),
-        similar(x0, length(sjac.res)),
-        similar(x0, length(sjac.cons_ext)),
-        similar(x0, length(shess.hess_ext)),
-        similar(x0, length(shess.C)),
-        similar(x0, nθ),
-        similar(x0, nθ),
-        similar(x0, nvar + nθ),
-        reverse([s.offset for s in ordered]),
-        copy(sjac.stage_o1),
-        copy(shess.stage_o2),
-        _seg_copy(x0, gs_dst, gs_src),
-        [_seg_prod(x0, gc_dst[l], gc_a[l], gc_b[l]) for l in nlv:-1:1],
-        _seg_copy(x0, lo_dst, lo_src),
-        _seg_copy(x0, lc_dst, lc_src),
-        [_seg_prod(x0, lch_dst[l], lch_a[l], lch_b[l]) for l in nlv:-1:1],
-        _seg_copy(x0, mu_cons_dst, mu_cons_src),
-        SegCopy{VI, VT}[mu_stage[l] for l in nlv:-1:1],
-        SegCopy{VI, VT}[seg_res_copy...],
-        SegProd{VI, VT}[seg_res_prod...],
-        _seg_copy(x0, sjac.jac_copy_dst, sjac.jac_copy_src),
-        _seg_prod(x0, sjac.jac_prod_dst, sjac.jac_prod_a, sjac.jac_prod_b),
-        SegCopy{VI, VT}[seg_ccopy...],
-        SegProd{VI, VT}[seg_cmul1...],
-        SegProd{VI, VT}[seg_cmul2...],
-        SegProdC{VI, typeof(similar(x0, 0))}[seg_amul...],
-        SegProdC{VI, typeof(similar(x0, 0))}[seg_hmul...],
+        P.nvar,
+        P.nθ,
+        similar(x0, P.n_stage_ext),
+        similar(x0, P.n_res),
+        similar(x0, P.n_cons_ext),
+        similar(x0, P.n_hess_ext),
+        similar(x0, P.n_C),
+        similar(x0, P.nθ),
+        similar(x0, P.nθ),
+        similar(x0, P.nvar + P.nθ),
+        P.θoff,
+        P.o1base,
+        P.o2base,
+        cp(P.grad_scatter),
+        SegProd{VI, VT}[pr(q) for q in P.grad_chain],
+        cp(P.lam_obj),
+        cp(P.lam_con),
+        SegProd{VI, VT}[pr(q) for q in P.lam_chain],
+        cp(P.mu_cons),
+        SegCopy{VI, VT}[cp(q) for q in P.mu_stage],
+        SegCopy{VI, VT}[cp(q) for q in P.res_copy],
+        SegProd{VI, VT}[pr(q) for q in P.res_prod],
+        cp(P.jac_copy),
+        pr(P.jac_prod),
+        SegCopy{VI, VT}[cp(q) for q in P.ccopy],
+        SegProd{VI, VT}[pr(q) for q in P.cmul1],
+        SegProd{VI, VT}[pr(q) for q in P.cmul2],
+        SegProdC{VI, VC}[prc(q) for q in P.amul],
+        SegProdC{VI, VC}[prc(q) for q in P.hmul],
         _seg_rank1(x0, shess),
-        _seg_copy(x0, shess.hess_copy_dst, shess.hess_copy_src),
+        cp(P.hess_copy),
         similar(x0, length(shess.rows)),
-        _seg_prod(x0, hp_dst, hp_a, hp_b),
-        SegPlan{VI, VT}[_sum_plan(x0, s) for s in reverse(ordered)],
+        pr(P.hprod),
+        SegPlan{VI, VT}[_sum_plan(x0, s) for s in stages_h],
     )
 end
 

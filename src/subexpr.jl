@@ -646,6 +646,13 @@ end
     f(first(t), i)
     return _foreach_stage(f, Base.tail(t), i + 1)
 end
+# a vector or long tuple of blocks (see `_LongTuple`), walked by loop
+@inline function _foreach_stage(f, t, i = 1)
+    for (k, b) in enumerate(t)
+        f(b, i + k - 1)
+    end
+    return nothing
+end
 # `f(t[l])` for a runtime index `l`
 @inline _at_stage(f, ::Tuple{}, l) = nothing
 @inline _at_stage(f, t::Tuple, l) = l == 1 ? (f(first(t)); nothing) : _at_stage(f, Base.tail(t), l - 1)
@@ -1275,6 +1282,191 @@ end
         end
     end
     return nothing
+end
+
+# ── device programs ───────────────────────────────────────────────────────────
+# The index programs a device evaluates a model with buffered subexpressions by, as host
+# lists: each program is `y[dst[k]] += ...` over its entries, in no particular order. A
+# device backend groups the entries by destination (see `segment_by_dst`) and runs one
+# reduction per destination. Shared by the KernelAbstractions extension and by compiled
+# libraries (ExaModelsCompiler), so both evaluate the same programs.
+#
+# Level `l` counts stages oldest-first; per-level lists that run in the stage tuple's order
+# (newest-first) are returned in that order.
+
+"""
+    segment_by_dst(dst) -> (perm, dstu, ptr)
+
+Groups program entries by destination: `dst[perm]` is sorted, `dstu` holds its distinct
+values, and the entries of `dstu[s]` are `perm[ptr[s]:(ptr[s + 1] - 1)]`.
+"""
+function segment_by_dst(dst::Vector{Int})
+    p = sortperm(dst)
+    dstu = Int[]
+    ptr = Int[1]
+    for k in eachindex(p)
+        d = dst[p[k]]
+        if k == 1 || d != dst[p[k - 1]]
+            push!(dstu, d)
+            push!(ptr, ptr[end])
+        end
+        ptr[end] += 1
+    end
+    return p, dstu, ptr
+end
+
+# objective gradient slots (comp1 space) → (target, slot); a negative target is a θ slot
+function _grad_structure_host!(::Type{T}, objs, gsp) where {T}
+    _foreach_stage(objs) do obj, _
+        f = obj.f
+        for k in eachindex(obj.itr)
+            p = obj.itr[k]
+            graph = f.f(p, AdjointNodeSource(NaNSource{T}()), NaNSource{T}())
+            grpass(graph, _comp1(f, p), gsp, offset1(obj, k), 0, T(NaN))
+        end
+    end
+    return gsp
+end
+
+"""
+    rank1_tables(shess) -> (pat, pslot_ptr, pslot)
+
+For the sum-slot curvature program of `shess` (`hess[pat_dst] += μ * res[.] * res[.]`):
+the support table of each table entry (`pat`), and the slots that use each support table
+(`pslot[pslot_ptr[q]:(pslot_ptr[q + 1] - 1)]`).
+"""
+function rank1_tables(sh)
+    npat = length(sh.pat_ptr) - 1
+    pat = zeros(Int, length(sh.pat_dst))
+    for q in 1:npat
+        pat[sh.pat_ptr[q]:(sh.pat_ptr[q + 1] - 1)] .= q
+    end
+    cnt = zeros(Int, npat)
+    for q in sh.rk_pat
+        cnt[q] += 1
+    end
+    pslot_ptr = cumsum(vcat(1, cnt))
+    pslot = zeros(Int, length(sh.rk_pat))
+    fillp = pslot_ptr[1:npat]
+    for (k, q) in pairs(sh.rk_pat)
+        pslot[fillp[q]] = k
+        fillp[q] += 1
+    end
+    return pat, pslot_ptr, pslot
+end
+
+_cp(dst, src) = (; dst, src)
+_pr(dst, a, b) = (; dst, a, b)
+
+"""
+    subexpr_programs(T, stages, objs, cons, nvar, nθ, nnzg, nnzj, nnzh, sjac, shess, localrows)
+
+The device programs of a model with buffered subexpressions (host blocks), built from the
+host artifacts `sjac`, `shess` and `localrows` of `_build_subexpr_jac` / `_build_subexpr_hess`.
+`nnzg`, `nnzj` and `nnzh` are the model's extended gradient, Jacobian and consumer
+Hessian sizes.
+"""
+function subexpr_programs(::Type{T}, stages::Tuple, objs, cons, nvar, nθ, nnzg, nnzj, nnzh, sjac, shess, localrows) where {T}
+    ordered = reverse(stages)                      # oldest first; level l = index
+    nlv = length(ordered)
+    slotlvl = zeros(Int, nθ)
+    offs = map(s -> s.offset, ordered)
+    for (i, (off, len)) in enumerate(map(s -> (s.offset, _stage_len(s)), ordered))
+        slotlvl[(off + 1):(off + len)] .= i
+    end
+
+    # gradient slots: (target, slot), θ targets shifted past the variables
+    gsp = fill((0, 0), nnzg)
+    _grad_structure_host!(T, objs, gsp)
+    gs_dst = Int[]; gs_src = Int[]; lo_dst = Int[]; lo_src = Int[]
+    for (t, l) in gsp
+        l == 0 && continue
+        push!(gs_dst, t > 0 ? t : nvar - t); push!(gs_src, l)
+        if t < 0
+            push!(lo_dst, -t); push!(lo_src, l)
+        end
+    end
+    # constraint Jacobian slots that read a θ slot
+    jrows = zeros(Int, nnzj); jcols = zeros(Int, nnzj)
+    _jac_structure!(T, cons, jrows, jcols)
+    lc_dst = Int[]; lc_src = Int[]
+    for ind in eachindex(jcols)
+        if jcols[ind] < 0
+            push!(lc_dst, -jcols[ind]); push!(lc_src, ind)
+        end
+    end
+    # extended Hessian: dead (-j,-j) slots, by source (consumers or a stage level)
+    nnzh_ext = length(shess.hess_ext)
+    herows = zeros(Int, nnzh_ext); hecols = zeros(Int, nnzh_ext)
+    _obj_hess_structure!(T, objs, herows, hecols)
+    _con_hess_structure!(T, cons, herows, hecols)
+    stage_o2_old = reverse(shess.stage_o2)         # oldest-first bases
+    _foreach_stage((s, si) -> _stage_hess_structure!(T, herows, hecols, s, stage_o2_old[si]), ordered)
+    mu_cons_dst = Int[]; mu_cons_src = Int[]
+    mu_dst = [Int[] for _ in 1:nlv]; mu_src = [Int[] for _ in 1:nlv]
+    for ind in eachindex(herows)
+        r = herows[ind]
+        (r < 0 && r == hecols[ind]) || continue
+        if ind <= nnzh
+            push!(mu_cons_dst, -r); push!(mu_cons_src, ind)
+        else
+            si = searchsortedlast(stage_o2_old, ind - 1)
+            push!(mu_dst[si], -r); push!(mu_src[si], ind)
+        end
+    end
+    # localrow chains per source level: full (gradient) and slot-only (λ)
+    gc = [_pr(Int[], Int[], Int[]) for _ in 1:nlv]
+    lch = [_pr(Int[], Int[], Int[]) for _ in 1:nlv]
+    for (row, lst) in localrows
+        l = slotlvl[row]
+        for (col, pos) in lst
+            push!(gc[l].dst, col > 0 ? col : nvar - col); push!(gc[l].a, nvar + row); push!(gc[l].b, pos)
+            if col < 0
+                push!(lch[l].dst, -col); push!(lch[l].a, row); push!(lch[l].b, pos)
+            end
+        end
+    end
+    cmul1 = typeof(_pr(Int[], Int[], Int[]))[]
+    cmul2 = typeof(_pr(Int[], Int[], Int[]))[]
+    for (i, r) in enumerate(shess.lvl_cmul)
+        ph = shess.cmul_ph[i]
+        r1 = first(r):(first(r) + ph - 1)
+        r2 = (first(r) + ph):last(r)
+        push!(cmul1, _pr(shess.cmul_dst[r1], shess.cmul_src[r1], shess.cmul_a[r1]))
+        push!(cmul2, _pr(shess.cmul_dst[r2], shess.cmul_src[r2], shess.cmul_a[r2]))
+    end
+    # symmetric COO product Hv = H v: one term per stored entry, mirrored off the diagonal
+    hp = _pr(Int[], Int[], Int[])
+    for k in eachindex(shess.rows, shess.cols)
+        row = shess.rows[k]; col = shess.cols[k]
+        push!(hp.dst, row); push!(hp.a, k); push!(hp.b, col)
+        if row != col
+            push!(hp.dst, col); push!(hp.a, k); push!(hp.b, row)
+        end
+    end
+    return (;
+        nvar = Int(nvar), nθ = Int(nθ),
+        θoff = reverse(collect(offs)), o1base = copy(sjac.stage_o1), o2base = copy(shess.stage_o2),
+        grad_scatter = _cp(gs_dst, gs_src),
+        grad_chain = [gc[l] for l in nlv:-1:1],
+        lam_obj = _cp(lo_dst, lo_src),
+        lam_con = _cp(lc_dst, lc_src),
+        lam_chain = [lch[l] for l in nlv:-1:1],
+        mu_cons = _cp(mu_cons_dst, mu_cons_src),
+        mu_stage = [_cp(mu_dst[l], mu_src[l]) for l in nlv:-1:1],
+        res_copy = [_cp(sjac.res_copy_dst[r], sjac.res_copy_src[r]) for r in sjac.lvl_res_copy],
+        res_prod = [_pr(sjac.res_prod_dst[r], sjac.res_prod_a[r], sjac.res_prod_b[r]) for r in sjac.lvl_res_prod],
+        jac_copy = _cp(sjac.jac_copy_dst, sjac.jac_copy_src),
+        jac_prod = _pr(sjac.jac_prod_dst, sjac.jac_prod_a, sjac.jac_prod_b),
+        ccopy = [_cp(shess.ccopy_dst[r], shess.ccopy_src[r]) for r in shess.lvl_ccopy],
+        cmul1, cmul2,
+        amul = [(; _pr(shess.amul_dst[r], shess.amul_src[r], shess.amul_a[r])..., c = fill(T(2), length(r))) for r in shess.lvl_amul],
+        hmul = [(; _pr(shess.hmul_dst[r], shess.hmul_src[r], shess.hmul_a[r])..., c = shess.hmul_c[r]) for r in shess.lvl_hmul],
+        hess_copy = _cp(shess.hess_copy_dst, shess.hess_copy_src),
+        hprod = hp,
+        n_stage_ext = length(sjac.stage_ext), n_res = length(sjac.res), n_cons_ext = length(sjac.cons_ext),
+        n_hess_ext = nnzh_ext, n_C = length(shess.C),
+    )
 end
 
 # Device (KernelAbstractions) support artifact: the extension provides a method
