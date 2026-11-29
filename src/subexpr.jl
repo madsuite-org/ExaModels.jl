@@ -638,6 +638,18 @@ function _stage_jac_structure(::Type{T}, s::SubexprSumStage) where {T}
     return erows, copy(s.src)
 end
 
+# The structure builders take the stages as a tuple of mixed stage types. A `for` loop or a
+# runtime index over such a tuple infers each stage as a union, or as `Any` beyond a few
+# types, which `juliac --trim` refuses; these visit the stages type-stably.
+@inline _foreach_stage(f, ::Tuple{}, i = 1) = nothing
+@inline function _foreach_stage(f, t::Tuple, i = 1)
+    f(first(t), i)
+    return _foreach_stage(f, Base.tail(t), i + 1)
+end
+# `f(t[l])` for a runtime index `l`
+@inline _at_stage(f, ::Tuple{}, l) = nothing
+@inline _at_stage(f, t::Tuple, l) = l == 1 ? (f(first(t)); nothing) : _at_stage(f, Base.tail(t), l - 1)
+
 _build_subexpr_jac(::Type{T}, stages::Tuple{}, cons, nnzj_ext) where {T} =
     (nothing, nothing, nothing)
 
@@ -647,7 +659,7 @@ _zeros(::Type{T}, n) where {T} = zeros(T, n)
 
 function _build_subexpr_jac(::Type{T}, stages::Tuple, cons, nnzj_ext) where {T}
     cons = _host_blocks(cons)
-    ordered = reverse(collect(Any, _host_blocks(stages)))   # oldest first
+    ordered = reverse(_host_blocks(stages))   # oldest first
     # θ-slot → [(xcol, res index)] : stage Jacobians fully resolved to x-columns
     resolved = Dict{Int, Vector{Tuple{Int, Int}}}()
     # θ-slot → [(signed col, stage_ext index)] : ONE-level (local) rows, used by
@@ -655,17 +667,16 @@ function _build_subexpr_jac(::Type{T}, stages::Tuple, cons, nnzj_ext) where {T}
     localrows = Dict{Int, Vector{Tuple{Int, Int}}}()
     res_copy_dst = Int[]; res_copy_src = Int[]
     res_prod_dst = Int[]; res_prod_a = Int[]; res_prod_b = Int[]
-    res_n = 0
+    res_n = Ref(0)   # a Ref: `getres!` below updates it, and a captured local it assigns would be boxed
     rowmaps = Dict{Int, Dict{Int, Int}}()
     stage_o1 = Int[]
     lvl_res_copy = UnitRange{Int}[]
     lvl_res_prod = UnitRange{Int}[]
     off = 0
-    for s in ordered
+    for (erows, ecols) in map(s -> _stage_jac_structure(T, s), ordered)
         push!(stage_o1, off)
         rc0 = length(res_copy_dst)
         rp0 = length(res_prod_dst)
-        erows, ecols = _stage_jac_structure(T, s)
         for ind in 1:length(erows)
             row = erows[ind]
             col = ecols[ind]::Int
@@ -678,9 +689,9 @@ function _build_subexpr_jac(::Type{T}, stages::Tuple, cons, nnzj_ext) where {T}
             lst = get!(() -> Tuple{Int, Int}[], resolved, row)
             rmap = get!(() -> Dict{Int, Int}(), rowmaps, row)
             getres!(xc) = get!(rmap, xc) do
-                res_n += 1
-                push!(lst, (xc, res_n))
-                res_n
+                res_n[] += 1
+                push!(lst, (xc, res_n[]))
+                res_n[]
             end
             if col > 0
                 push!(res_copy_dst, getres!(col))
@@ -731,7 +742,7 @@ function _build_subexpr_jac(::Type{T}, stages::Tuple, cons, nnzj_ext) where {T}
         SubexprJac{T}(
             _zeros(T, off),
             stage_o1,
-            _zeros(T, res_n),
+            _zeros(T, res_n[]),
             res_copy_dst,
             res_copy_src,
             res_prod_dst,
@@ -916,26 +927,23 @@ _stage_hess_structure!(::Type{T}, erows, ecols, s::SubexprSumStage, base) where 
 function _build_subexpr_hess(::Type{T}, stages::Tuple, objs, cons, nnzh_ext, localrows, resolved, nθ) where {T}
     objs = _host_blocks(objs)
     cons = _host_blocks(cons)
-    ordered = reverse(collect(Any, _host_blocks(stages)))   # oldest first: levels 1..nlv
+    ordered = reverse(_host_blocks(stages))   # oldest first: levels 1..nlv
     nlv = length(ordered)
     stage_o2 = Int[]
     total = nnzh_ext
-    for s in ordered
+    for len in map(_stage_o2len, ordered)
         push!(stage_o2, total)
-        total += _stage_o2len(s)
+        total += len
     end
     erows = zeros(Int, total)
     ecols = zeros(Int, total)
     _obj_hess_structure!(T, objs, erows, ecols)
     _con_hess_structure!(T, cons, erows, ecols)
-    for (si, s) in enumerate(ordered)
-        _stage_hess_structure!(T, erows, ecols, s, stage_o2[si])
-    end
+    _foreach_stage((s, si) -> _stage_hess_structure!(T, erows, ecols, s, stage_o2[si]), ordered)
 
     slotlvl = zeros(Int, nθ)
-    for (i, s) in enumerate(ordered)
-        lo, hi = (s.offset + 1)::Int, (s.offset + _stage_len(s))::Int
-        slotlvl[lo:hi] .= i
+    for (i, (off, len)) in enumerate(map(s -> (s.offset, _stage_len(s)), ordered))
+        slotlvl[(off + 1):(off + len)] .= i
     end
     lvlof(ξ) = ξ > 0 ? 0 : slotlvl[-ξ]
     normp(a, b) = a >= b ? (a, b) : (b, a)
@@ -995,8 +1003,10 @@ function _build_subexpr_hess(::Type{T}, stages::Tuple, objs, cons, nnzh_ext, loc
     # entries of its own, whereas slots with one x-support share one table.
     # The pair value is the MATRIX entry counted once (a diagonal pair is the
     # plain square, no doubling), matching `emit`.
-    _emit_sum_rank1!(s::SubexprStage, muactive) = nothing
-    function _emit_sum_rank1!(s::SubexprSumStage, muactive)
+    # One method, so the local function is not boxed (a second method definition is a
+    # second assignment to its name); only a sum stage has rank-1 terms.
+    function _emit_sum_rank1!(s, muactive)
+        s isa SubexprSumStage || return nothing
         for j in 1:s.n
             slot = s.offset + j
             muactive[slot] || continue
@@ -1030,7 +1040,7 @@ function _build_subexpr_hess(::Type{T}, stages::Tuple, objs, cons, nnzh_ext, loc
         # reached, every writer of abuf2[slot] for a level-l slot has been
         # emitted (consumer/stage seeds at classification, amul targets from
         # newer levels), so `muactive` is final for this level's slots.
-        _emit_sum_rank1!(ordered[l], muactive)
+        _at_stage(s -> _emit_sum_rank1!(s, muactive), ordered, l)
         d = entries[l]
         expand(p, cp) = begin
             ξexp, oth = lvlof(p[1]) == l ? (p[1], p[2]) : (p[2], p[1])
