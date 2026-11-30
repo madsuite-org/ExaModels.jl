@@ -25,6 +25,22 @@ function _oracle_hess!(hv::AbstractVector, xv::AbstractVector, yv::AbstractVecto
     return nothing
 end
 
+# Scalar oracle objective term (x3 - x4)^2: zero and stationary at the optimum, so it
+# leaves the solution below unchanged. Compiling it exercises the scalar-oracle path.
+_soracle_f(xv::AbstractVector) = (xv[3] - xv[4])^2
+function _soracle_grad!(gv::AbstractVector, xv::AbstractVector)
+    fill!(gv, 0.0)
+    gv[3] = 2.0 * (xv[3] - xv[4])
+    gv[4] = -2.0 * (xv[3] - xv[4])
+    return nothing
+end
+function _soracle_hess!(hv::AbstractVector, xv::AbstractVector)
+    hv[1] = 2.0   # (3, 3)
+    hv[2] = -2.0  # (4, 3)
+    hv[3] = 2.0   # (4, 4)
+    return nothing
+end
+
 # Build the test NLP:
 #   min  x1^2 + x2^2 + x3^2 + x4^2
 #   s.t. x1 + x2 = 1          (SIMD constraint)
@@ -50,6 +66,10 @@ end
         hess! = _oracle_hess!,
     )
     c4 = constraint(c3, oracle)
+    c4 = objective(c4, ScalarNonlinearOracle(
+        nvar = 4, f = _soracle_f, grad! = _soracle_grad!, hess! = _soracle_hess!,
+        hess_rows = [3, 4, 4], hess_cols = [3, 3, 4], adapt = Val(true),
+    ))
 
     return ExaModel(c4)
 end
