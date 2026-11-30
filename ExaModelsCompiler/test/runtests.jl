@@ -1141,7 +1141,8 @@ module ExaModelsCompilerTest
             # environment; set EXAMODELSCOMPILER_TEST_CUDA=1 to run it.
             cuda = get(ENV, "EXAMODELSCOMPILER_TEST_CUDA", "") == "1"
             cuda && @eval Main using CUDACore, GPUCompiler, CUDA
-            r = compile_library(joinpath(OUT, "orc"), :orc => c; device = cuda ? :cuda : :cpu)
+            # loaded just above, so the extension's methods are newer than this function
+            r = Base.invokelatest(compile_library, joinpath(OUT, "orc"), :orc => c; device = cuda ? :cuda : :cpu)
             lib = CNLPLib.load(r.libpath)
             h = CNLPLib.CNLPModel(lib; prefix = r.prefix)
             @test NLPModels.obj(h, x) ≈ NLPModels.obj(ref, x)
@@ -1149,11 +1150,12 @@ module ExaModelsCompilerTest
             @test NLPModels.hess_coord(h, x, y) ≈ NLPModels.hess_coord(ref, x, y)
             if cuda
                 CUDA = Main.CUDA
-                d = CNLPLib.CNLPModel(lib; prefix = r.prefix, backend = CUDA.CUDABackend())
-                X = CUDA.CuArray(x)
-                @test NLPModels.obj(d, X) ≈ NLPModels.obj(ref, x)
-                @test Array(NLPModels.grad(d, X)) ≈ NLPModels.grad(ref, x)
-                @test Array(NLPModels.hess_coord(d, X, CUDA.CuArray(y))) ≈ NLPModels.hess_coord(ref, x, y)
+                il = Base.invokelatest
+                d = il(CNLPLib.CNLPModel, lib; prefix = r.prefix, backend = il(CUDA.CUDABackend))
+                X = il(CUDA.CuArray, x)
+                @test il(NLPModels.obj, d, X) ≈ NLPModels.obj(ref, x)
+                @test Array(il(NLPModels.grad, d, X)) ≈ NLPModels.grad(ref, x)
+                @test Array(il(NLPModels.hess_coord, d, X, il(CUDA.CuArray, y))) ≈ NLPModels.hess_coord(ref, x, y)
             end
         end
     end
