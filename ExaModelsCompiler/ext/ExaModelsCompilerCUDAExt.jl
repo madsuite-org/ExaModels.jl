@@ -322,17 +322,27 @@ function _host_fallback_source(p::AbstractString)
         pr("        end")
         pr("    end")
     end
-    cb("obj_d", "id::Int64, xh::Ptr{Cdouble}, out::Ptr{Cdouble}",
-       "            unsafe_store!(out, ExaModels.obj(m, x))\n")
-    cb("grad_d", "id::Int64, xh::Ptr{Cdouble}, gh::Ptr{Cdouble}",
-       "            MiniAOT.htod!(gh, ExaModels.grad!(m, x, zeros(n)))\n")
-    cb("cons_d", "id::Int64, xh::Ptr{Cdouble}, ch::Ptr{Cdouble}",
-       "            k = m.meta.ncon; k == 0 || MiniAOT.htod!(ch, ExaModels.cons_nln!(m, x, zeros(k)))\n")
-    cb("jac_d", "id::Int64, xh::Ptr{Cdouble}, vh::Ptr{Cdouble}",
-       "            z = m.meta.nnzj; z == 0 || MiniAOT.htod!(vh, ExaModels.jac_coord!(m, x, zeros(z)))\n")
-    cb("hess_d", "id::Int64, xh::Ptr{Cdouble}, yh::Ptr{Cdouble}, obj_weight::Cdouble, vh::Ptr{Cdouble}",
-       "            z = m.meta.nnzh; y = MiniAOT.dtoh(yh, m.meta.ncon)\n" *
-       "            z == 0 || MiniAOT.htod!(vh, ExaModels.hess_coord!(m, x, y, zeros(z); obj_weight = obj_weight))\n")
+    cb(
+        "obj_d", "id::Int64, xh::Ptr{Cdouble}, out::Ptr{Cdouble}",
+        "            unsafe_store!(out, ExaModels.obj(m, x))\n"
+    )
+    cb(
+        "grad_d", "id::Int64, xh::Ptr{Cdouble}, gh::Ptr{Cdouble}",
+        "            MiniAOT.htod!(gh, ExaModels.grad!(m, x, zeros(n)))\n"
+    )
+    cb(
+        "cons_d", "id::Int64, xh::Ptr{Cdouble}, ch::Ptr{Cdouble}",
+        "            k = m.meta.ncon; k == 0 || MiniAOT.htod!(ch, ExaModels.cons_nln!(m, x, zeros(k)))\n"
+    )
+    cb(
+        "jac_d", "id::Int64, xh::Ptr{Cdouble}, vh::Ptr{Cdouble}",
+        "            z = m.meta.nnzj; z == 0 || MiniAOT.htod!(vh, ExaModels.jac_coord!(m, x, zeros(z)))\n"
+    )
+    cb(
+        "hess_d", "id::Int64, xh::Ptr{Cdouble}, yh::Ptr{Cdouble}, obj_weight::Cdouble, vh::Ptr{Cdouble}",
+        "            z = m.meta.nnzh; y = MiniAOT.dtoh(yh, m.meta.ncon)\n" *
+            "            z == 0 || MiniAOT.htod!(vh, ExaModels.hess_coord!(m, x, y, zeros(z); obj_weight = obj_weight))\n"
+    )
     return String(take!(io))
 end
 
@@ -464,8 +474,10 @@ function ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe
         for (k, st) in enumerate(stages)
             if st isa EM.SubexprSumStage
                 pr("        st$(k)_ptr::MiniAOT.Buffer{Int}; st$(k)_src::MiniAOT.Buffer{Int}; st$(k)_w::MiniAOT.Buffer{Float64}; st$(k)_init::MiniAOT.Buffer{Float64}")
-                push!(stfields, "MiniAOT.Buffer(Vector{Int}(m.subexprs[$k].ptr)), MiniAOT.Buffer(Vector{Int}(m.subexprs[$k].src)), " *
-                    "MiniAOT.Buffer(Vector{Float64}(m.subexprs[$k].w)), MiniAOT.Buffer(Vector{Float64}(m.subexprs[$k].init))")
+                push!(
+                    stfields, "MiniAOT.Buffer(Vector{Int}(m.subexprs[$k].ptr)), MiniAOT.Buffer(Vector{Int}(m.subexprs[$k].src)), " *
+                        "MiniAOT.Buffer(Vector{Float64}(m.subexprs[$k].w)), MiniAOT.Buffer(Vector{Float64}(m.subexprs[$k].init))"
+                )
             elseif !_isrange(st.itr)
                 pr("        st$(k)_itr::MiniAOT.Buffer{_itrT_$p(fieldtype(fieldtype(_MT_$p, :subexprs), $k))}")
                 push!(stfields, "MiniAOT.Buffer(vec(collect(m.subexprs[$k].itr)))")
@@ -589,7 +601,7 @@ function ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe
             stages[k] isa EM.SubexprSumStage ?
                 "            MiniAOT.launch(KERNELS_$p.sumstage, $(st(k)).n, $(D("g.theta")), MiniAOT.devptr(bf.st$(k)_ptr), $(st(k)).n, MiniAOT.devptr(bf.st$(k)_src), MiniAOT.devptr(bf.st$(k)_w), length(bf.st$(k)_src), MiniAOT.devptr(bf.st$(k)_init), x, n, bf.θoff[$k])\n" :
                 "            MiniAOT.launch(KERNELS_$p.sync_$k, $(stL(k)), $(st(k)).f, $(stitr(k)), $(stL(k)), $(D("g.theta")), x, n, bf.θoff[$k])\n"
-            for k in K:-1:1
+                for k in K:-1:1
         ]
     )
     stagej = "            MiniAOT.zero!(MiniAOT.devptr(bf.stage_ext), length(bf.stage_ext))\n" * join(
@@ -597,7 +609,7 @@ function ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe
             stages[k] isa EM.SubexprSumStage ?
                 "            MiniAOT.copy!(MiniAOT.offset(MiniAOT.devptr(bf.stage_ext), bf.o1base[$k]), MiniAOT.devptr(bf.st$(k)_w), length(bf.st$(k)_w))\n" :
                 "            MiniAOT.launch(KERNELS_$p.stagej_$k, $(stL(k)), $(st(k)).f, $(stitr(k)), $(stL(k)), $(D("bf.stage_ext")), x, n, $(D("g.theta")), bf.o1base[$k])\n"
-            for k in 1:K
+                for k in 1:K
         ]
     )
     resolve = "            MiniAOT.zero!(MiniAOT.devptr(bf.res), length(bf.res))\n" *
@@ -639,15 +651,15 @@ function ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe
         [
             (
                 stages[k] isa EM.SubexprSumStage ? "" :
-                "            MiniAOT.launch(KERNELS_$p.stageh_$k, $(stL(k)), $(st(k)).f, $(stitr(k)), $(stL(k)), $(D("bf.hess_ext")), x, n, $(D("g.theta")), MiniAOT.devptr(bf.abuf), MiniAOT.devptr(bf.abuf2), bf.nθ, bf.θoff[$k], bf.o2base[$k])\n"
+                    "            MiniAOT.launch(KERNELS_$p.stageh_$k, $(stL(k)), $(st(k)).f, $(stitr(k)), $(stL(k)), $(D("bf.hess_ext")), x, n, $(D("g.theta")), MiniAOT.devptr(bf.abuf), MiniAOT.devptr(bf.abuf2), bf.nθ, bf.θoff[$k], bf.o2base[$k])\n"
             ) *
-            "            _seg_$p($(D("bf.abuf2")), bf.mu_stage[$k], $(D("bf.hess_ext")), $(D("bf.hess_ext")), 0)\n" *
-            "            _seg_$p($(D("bf.abuf")), bf.lam_chain[$k], $(D("bf.abuf")), $(D("bf.stage_ext")), 1)\n" *
-            "            _seg_$p($(D("bf.C")), bf.ccopy[$k], $(D("bf.hess_ext")), $(D("bf.hess_ext")), 0)\n" *
-            "            _seg_$p($(D("bf.C")), bf.cmul1[$k], $(D("bf.C")), $(D("bf.stage_ext")), 1)\n" *
-            "            _seg_$p($(D("bf.C")), bf.cmul2[$k], $(D("bf.C")), $(D("bf.stage_ext")), 1)\n" *
-            "            _seg_$p($(D("bf.abuf2")), bf.amul[$k], $(D("bf.C")), $(D("bf.stage_ext")), 2)\n"
-            for k in 1:K
+                "            _seg_$p($(D("bf.abuf2")), bf.mu_stage[$k], $(D("bf.hess_ext")), $(D("bf.hess_ext")), 0)\n" *
+                "            _seg_$p($(D("bf.abuf")), bf.lam_chain[$k], $(D("bf.abuf")), $(D("bf.stage_ext")), 1)\n" *
+                "            _seg_$p($(D("bf.C")), bf.ccopy[$k], $(D("bf.hess_ext")), $(D("bf.hess_ext")), 0)\n" *
+                "            _seg_$p($(D("bf.C")), bf.cmul1[$k], $(D("bf.C")), $(D("bf.stage_ext")), 1)\n" *
+                "            _seg_$p($(D("bf.C")), bf.cmul2[$k], $(D("bf.C")), $(D("bf.stage_ext")), 1)\n" *
+                "            _seg_$p($(D("bf.abuf2")), bf.amul[$k], $(D("bf.C")), $(D("bf.stage_ext")), 2)\n"
+                for k in 1:K
         ]
     )
     callback(
