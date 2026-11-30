@@ -2564,9 +2564,13 @@ function obj(m::AbstractExaModel, x::AbstractVector)
     return _obj(m.objs, x, m.θ)
 end
 
-@inline function _obj((obj, objs...), x, θ)
-    s = _obj(objs, x, θ)
-    return s + _obj_block(obj, x, θ)
+# Walked with `Base.tail`, like the other block walkers: destructuring the
+# argument as `(obj, objs...)` goes through `Base.rest`, which is not inferred
+# for more than 10 remaining blocks, so `juliac --trim=safe` rejects models
+# with 12 to 32 objective blocks.
+@inline function _obj(objs::Tuple, x, θ)
+    s = _obj(Base.tail(objs), x, θ)
+    return s + _obj_block(first(objs), x, θ)
 end
 
 @inline _obj(obj::Tuple{}, x, θ) = zero(eltype(x))
