@@ -86,6 +86,28 @@ function download(s::Buffer{T}) where {T}
     )
     return d
 end
+# Copies between a raw device pointer (as a cnlp device callback receives it) and host memory.
+function dtoh(p::Ptr{T}, n::Int) where {T}
+    d = Vector{T}(undef, n)
+    n == 0 && return d
+    GC.@preserve d check(
+        ccall(
+            (:cuMemcpyDtoH_v2, libcuda), Cint, (Ptr{T}, UInt64, Csize_t),
+            d, reinterpret(UInt64, p), sizeof(T) * n
+        ), :cuMemcpyDtoH_v2
+    )
+    return d
+end
+function htod!(p::Ptr{T}, s::Vector{T}) where {T}
+    isempty(s) && return nothing
+    GC.@preserve s check(
+        ccall(
+            (:cuMemcpyHtoD_v2, libcuda), Cint, (UInt64, Ptr{T}, Csize_t),
+            reinterpret(UInt64, p), s, sizeof(T) * length(s)
+        ), :cuMemcpyHtoD_v2
+    )
+    return nothing
+end
 function zero!(p::Core.LLVMPtr{T, 1}, n::Int) where {T}
     n > 0 && check(
         ccall(

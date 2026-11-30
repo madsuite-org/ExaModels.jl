@@ -758,10 +758,12 @@ function _build_with_oracle(
     total_nnzj = n_simd_nnzj + total_oracle_nnzj + total_eval_nnzj
     total_nnzh = n_simd_nnzh + total_oracle_nnzh + total_eval_nnzh
 
-    # Build extended constraint bound arrays without mutating c
-    y0 = c.y0
-    lcon = c.lcon
-    ucon = c.ucon
+    # Build extended constraint bound arrays without mutating c: `append!` grows its
+    # first argument in place, so start from copies, or every model built from this
+    # core appends the oracle's rows to the core again.
+    y0 = copy(c.y0)
+    lcon = copy(c.lcon)
+    ucon = copy(c.ucon)
     for o in oracles
         y0 = append!(c.backend, y0, zero(eltype(c.θ)), o.ncon)
         lcon = append!(c.backend, lcon, o.lcon, o.ncon)
@@ -819,18 +821,16 @@ function _build_with_oracle(
     ]
 
     # Precompute eval caches
-    eval_jac_cursor = eval_jac_off
-    eval_hess_cursor = eval_hess_off
+    # Each cache's offsets are computed before the comprehension: a cursor
+    # reassigned inside it would be captured in a `Core.Box`, which leaves every
+    # use untyped and `juliac --trim=safe` unable to resolve it.
+    eval_jac_offs = eval_jac_off .+ _exclusive_cumsum(Int[e.nnzj for e in evaluators])
+    eval_hess_offs = eval_hess_off .+ _exclusive_cumsum(Int[e.nnzh for e in evaluators])
     eval_caches = [
-        begin
-                cache = _adapt_eval_cache(
-                    _build_eval_index_cache(T, evaluators[i], eval_jac_cursor, eval_hess_cursor),
-                    c.backend,
-                )
-                eval_jac_cursor += evaluators[i].nnzj
-                eval_hess_cursor += evaluators[i].nnzh
-                cache
-            end
+        _adapt_eval_cache(
+                _build_eval_index_cache(T, evaluators[i], eval_jac_offs[i], eval_hess_offs[i]),
+                c.backend,
+            )
             for i in eachindex(evaluators)
     ]
 
@@ -839,16 +839,12 @@ function _build_with_oracle(
     # Built as a comprehension (same cursor pattern as eval_caches) so the
     # vector's eltype stays concrete: an abstract-eltype cache vector makes
     # every grad!/hess_coord!/hprod! dispatch on the cache dynamically.
-    scalar_hess_cursor = hess_off
+    scalar_hess_offs = hess_off .+ _exclusive_cumsum(Int[o.nnzh for o in s_oracles])
     scalar_oracle_caches = [
-        begin
-                cache = _adapt_scalar_cache(
-                    _build_scalar_oracle_cache(T, s_oracles[i], scalar_hess_cursor),
-                    c.backend,
-                )
-                scalar_hess_cursor += s_oracles[i].nnzh
-                cache
-            end
+        _adapt_scalar_cache(
+                _build_scalar_oracle_cache(T, s_oracles[i], scalar_hess_offs[i]),
+                c.backend,
+            )
             for i in eachindex(s_oracles)
     ]
 
@@ -1729,3 +1725,6 @@ function embed_oracle(
     core = constraint(core, oracle)
     return core, z, oracle
 end
+
+# Offsets of consecutive blocks of sizes `n`: 0, n[1], n[1] + n[2], ...
+_exclusive_cumsum(n::Vector{Int}) = isempty(n) ? Int[] : [0; cumsum(n)[1:(end - 1)]]

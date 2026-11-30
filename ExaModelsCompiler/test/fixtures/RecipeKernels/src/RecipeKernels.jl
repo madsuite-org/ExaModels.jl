@@ -16,7 +16,7 @@ recompiles, whereas a closure carries a gensym that is not.
 """
 module RecipeKernels
 
-export alternating, offsets, doubled_args, parsed_args, table2d, datant, summary_writer, const_start, short_start, instance_report, solution_report, count_report
+export oracle_f, oracle_grad!, oracle_hess!, alternating, offsets, doubled_args, parsed_args, table2d, datant, summary_writer, const_start, short_start, instance_report, solution_report, count_report
 
 "Alternating starting point — the shape a per-index start generator takes."
 @inline alternating(i) = isodd(i) ? -1.2 : 1.0
@@ -94,6 +94,19 @@ function const_start(path::AbstractString, model)
     end
     n, m = model.meta.nvar, model.meta.ncon
     return (fill(v, n), fill(v, m), fill(v, n), fill(2v, n))
+end
+
+# Callbacks of a scalar oracle objective term, (x1 - 1)^4 + x2^2 x3: named functions a
+# modelling library owns, which the compiled library must carry and call.
+oracle_f(x) = (x[1] - 1)^4 + x[2]^2 * x[3]
+function oracle_grad!(g, x)
+    g[1] = 4 * (x[1] - 1)^3; g[2] = 2 * x[2] * x[3]; g[3] = x[2]^2
+    return g
+end
+"Lower triangle at (1,1), (2,2), (3,2)."
+function oracle_hess!(h, x)
+    h[1] = 12 * (x[1] - 1)^2; h[2] = 2 * x[3]; h[3] = 2 * x[2]
+    return h
 end
 
 "A start reader that returns one entry too few."
