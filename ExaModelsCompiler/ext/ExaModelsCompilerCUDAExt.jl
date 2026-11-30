@@ -162,7 +162,45 @@ end
 _isrange(itr) = itr isa UnitRange{Int}
 _itrtype(itr) = _isrange(itr) ? UnitRange{Int} : Tuple{LP{eltype(collect(itr))}, Int}
 
+# A model with oracles: the oracle callbacks are host Julia functions, which have no
+# device form here. Its device callbacks evaluate on the host: they copy x (and y) from
+# the device, call the host callbacks the library already carries, and copy the result
+# back. The ABI is that of every other device tier, and the values are the host tier's.
+function _host_fallback_source(p::AbstractString)
+    io = IOBuffer()
+    pr(s...) = println(io, s...)
+    pr("    # ── device tier for `$p`: host fallback (the model has oracles) ──")
+    pr("    Base.@ccallable function $(p)_device(id::Int64)::Int64")
+    pr("        return _valid_$p(id) ? Int64(1) : Int64(-1)")
+    pr("    end")
+    cb(name, sig, body) = begin
+        pr("    Base.@ccallable function $(p)_$name($sig)::Int64")
+        pr("        _valid_$p(id) || return Int64(1)")
+        pr("        try")
+        pr("            m = MODELS_$p[Int(id)]; n = m.meta.nvar; x = MiniAOT.dtoh(xh, n)")
+        print(io, body)
+        pr("            return Int64(0)")
+        pr("        catch")
+        pr("            return Int64(2)")
+        pr("        end")
+        pr("    end")
+    end
+    cb("obj_d", "id::Int64, xh::Ptr{Cdouble}, out::Ptr{Cdouble}",
+       "            unsafe_store!(out, ExaModels.obj(m, x))\n")
+    cb("grad_d", "id::Int64, xh::Ptr{Cdouble}, gh::Ptr{Cdouble}",
+       "            MiniAOT.htod!(gh, ExaModels.grad!(m, x, zeros(n)))\n")
+    cb("cons_d", "id::Int64, xh::Ptr{Cdouble}, ch::Ptr{Cdouble}",
+       "            k = m.meta.ncon; k == 0 || MiniAOT.htod!(ch, ExaModels.cons_nln!(m, x, zeros(k)))\n")
+    cb("jac_d", "id::Int64, xh::Ptr{Cdouble}, vh::Ptr{Cdouble}",
+       "            z = m.meta.nnzj; z == 0 || MiniAOT.htod!(vh, ExaModels.jac_coord!(m, x, zeros(z)))\n")
+    cb("hess_d", "id::Int64, xh::Ptr{Cdouble}, yh::Ptr{Cdouble}, obj_weight::Cdouble, vh::Ptr{Cdouble}",
+       "            z = m.meta.nnzh; y = MiniAOT.dtoh(yh, m.meta.ncon)\n" *
+       "            z == 0 || MiniAOT.htod!(vh, ExaModels.hess_coord!(m, x, y, zeros(z); obj_weight = obj_weight))\n")
+    return String(take!(io))
+end
+
 function ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe)
+    probe isa EM.ExaModelWithOracle && return _host_fallback_source(p)
     objs, cons = probe.objs, probe.cons
     (objs isa Tuple && cons isa Tuple) || error(
         "`$p`: device = :cuda needs the model's blocks stored as a Tuple; this model " *
