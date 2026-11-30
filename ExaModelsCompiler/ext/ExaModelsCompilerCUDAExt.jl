@@ -151,30 +151,98 @@ function k_seg(
     end
     return
 end
-# μ ∇v ∇vᵀ of the sum slots (`_SegRank1Op` in ExaModelsKABuffered)
-function k_rank1(
-        yp::LP{Float64}, yn::Int, dp::LP{Int}, pp::LP{Int}, ns::Int, ap::LP{Int}, bp::LP{Int},
-        patp::LP{Int}, ne::Int, qp::LP{Int}, nq::Int, slp::LP{Int}, nsl::Int, rsp::LP{Int},
-        rpp::LP{Int}, nr::Int, rrp::LP{Int}, nrr::Int, resp::LP{Float64}, nres::Int,
-        mup::LP{Float64}, nmu::Int
+# μ ∇v ∇vᵀ of the sum slots, by Hessian row (`krank1_gather` / `krank1_chunk` /
+# `krank1_sum` in ExaModelsKABuffered, same constants): pass 1 writes one partial row per
+# chunk of a row's slot entries, one 256-thread block per chunk (MiniAOT.launch's block
+# size); pass 2 sums the partial rows into each destination.
+const RANK1_GROUP = 256
+const RANK1_SPAN = 1024
+function k_rank1_gather(rvp::LP{Float64}, nrv::Int, resp::LP{Float64}, nres::Int, rrp::LP{Int})
+    i = _tid()
+    if i <= nrv
+        rv = _w(rvp, nrv); res = _w(resp, nres); rk_res = _w(rrp, nrv)
+        @inbounds rv[i] = res[rk_res[i]]
+    end
+    return
+end
+function k_rank1_chunk(
+        scp::LP{Float64}, nsc::Int, crp::LP{Int}, clp::LP{Int}, chp::LP{Int}, cop::LP{Int}, nch::Int,
+        imp::LP{Int}, ibp::LP{Int}, iap::LP{Int}, ninc::Int, rcp::LP{Int}, rvp::LP{Float64}, nrv::Int,
+        qpp::LP{Int}, qcp::LP{Int}, nrow::Int, nq::Int, mup::LP{Float64}, nmu::Int
     )
-    s = _tid()
-    if s <= ns
-        y = _w(yp, yn); d = _w(dp, ns); ptr = _w(pp, ns + 1); a = _w(ap, ne); b = _w(bp, ne)
-        pat = _w(patp, ne); pslot_ptr = _w(qp, nq); pslot = _w(slp, nsl); rk_slot = _w(rsp, nr)
-        rk_ptr = _w(rpp, nr + 1); rk_res = _w(rrp, nrr); res = _w(resp, nres); μs = _w(mup, nmu)
-        acc = 0.0
-        @inbounds for l in ptr[s]:(ptr[s + 1] - 1)
-            q = pat[l]; ea = a[l]; eb = b[l]
-            for t in pslot_ptr[q]:(pslot_ptr[q + 1] - 1)
-                k = pslot[t]
-                μ = μs[rk_slot[k]]
-                base = rk_ptr[k] - 1
-                v = μ * res[rk_res[base + ea]] * res[rk_res[base + eb]]
-                acc += ifelse(iszero(μ), zero(v), v)
+    g = Int(blockIdx().x)
+    l = Int(threadIdx().x)
+    G = RANK1_GROUP
+    sc = CUDACore.CuStaticSharedArray(Float64, RANK1_SPAN)
+    pos = CUDACore.CuStaticSharedArray(Int32, RANK1_SPAN)
+    scratch = _w(scp, nsc); ch_row = _w(crp, nch); ch_lo = _w(clp, nch); ch_hi = _w(chp, nch); ch_off = _w(cop, nch)
+    inc_mu = _w(imp, ninc); inc_base = _w(ibp, ninc); inc_a = _w(iap, ninc); rk_col = _w(rcp, nrv); rv = _w(rvp, nrv)
+    rr_ptr = _w(qpp, nrow + 1); rr_col = _w(qcp, nq); μs = _w(mup, nmu)
+    @inbounds begin
+        r = ch_row[g]
+        lo = rr_ptr[r]
+        hi = rr_ptr[r + 1] - 1
+        off = ch_off[g] + 1 - lo
+        c0 = rr_col[lo]
+        loc = r - c0 < RANK1_SPAN
+        p = lo + l - 1
+        while p <= hi
+            if loc
+                sc[p - lo + 1] = 0.0
+                pos[rr_col[p] - c0 + 1] = Int32(p - lo + 1)
+            else
+                scratch[off + p] = 0.0
+            end
+            p += G
+        end
+        CUDACore.sync_threads()
+        for t in ch_lo[g]:ch_hi[g]
+            μ = μs[inc_mu[t]]
+            if !iszero(μ)
+                base = inc_base[t]
+                a = inc_a[t]
+                va = μ * rv[base + a]
+                b = l
+                while b <= a
+                    c = rk_col[base + b]
+                    v = va * rv[base + b]
+                    if loc
+                        sc[pos[c - c0 + 1]] += v
+                    else
+                        scratch[off + EM.rank1_seek(rr_col, lo, hi, c)] += v
+                    end
+                    b += G
+                end
+            end
+            CUDACore.sync_threads()
+        end
+        if loc
+            p = lo + l - 1
+            while p <= hi
+                scratch[off + p] = sc[p - lo + 1]
+                p += G
             end
         end
-        @inbounds y[d[s]] += acc
+    end
+    return
+end
+function k_rank1_sum(
+        yp::LP{Float64}, yn::Int, rwp::LP{Int}, qpp::LP{Int}, qdp::LP{Int}, nq::Int, nrow::Int,
+        rcp::LP{Int}, cop::LP{Int}, nch::Int, scp::LP{Float64}, nsc::Int
+    )
+    e = _tid()
+    if e <= nq
+        y = _w(yp, yn); rr_row = _w(rwp, nq); rr_ptr = _w(qpp, nrow + 1); rr_dst = _w(qdp, nq)
+        rch_ptr = _w(rcp, nrow + 1); ch_off = _w(cop, nch); scratch = _w(scp, nsc)
+        @inbounds begin
+            r = rr_row[e]
+            j = e - rr_ptr[r] + 1
+            acc = 0.0
+            for c in rch_ptr[r]:(rch_ptr[r + 1] - 1)
+                acc += scratch[ch_off[c] + j]
+            end
+            y[rr_dst[e]] += acc
+        end
     end
     return
 end
@@ -325,7 +393,9 @@ function ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe
     push!(kernels, ("scatter", k_scatter, (V..., V..., LP{Int}, LP{Int}, Int)))
     if buffered
         push!(kernels, ("seg", k_seg, (V..., LP{Int}, LP{Int}, Int, LP{Int}, LP{Int}, LP{Float64}, Int, V..., V..., Int)))
-        push!(kernels, ("rank1", k_rank1, (V..., LP{Int}, LP{Int}, Int, LP{Int}, LP{Int}, LP{Int}, Int, LP{Int}, Int, LP{Int}, Int, LP{Int}, LP{Int}, Int, LP{Int}, Int, V..., V...)))
+        push!(kernels, ("rank1_gather", k_rank1_gather, (V..., V..., LP{Int})))
+        push!(kernels, ("rank1_chunk", k_rank1_chunk, (V..., LP{Int}, LP{Int}, LP{Int}, LP{Int}, Int, LP{Int}, LP{Int}, LP{Int}, Int, LP{Int}, LP{Float64}, Int, LP{Int}, LP{Int}, Int, Int, V...)))
+        push!(kernels, ("rank1_sum", k_rank1_sum, (V..., LP{Int}, LP{Int}, LP{Int}, Int, Int, LP{Int}, LP{Int}, Int, V...)))
         any(st -> st isa EM.SubexprSumStage, stages) &&
             push!(kernels, ("sumstage", k_sumstage, (V..., LP{Int}, Int, LP{Int}, LP{Float64}, Int, LP{Float64}, V..., Int)))
         for (k, st) in enumerate(stages)
@@ -419,8 +489,10 @@ function ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe
         pr("        grad_chain::Vector{MiniAOT.Seg}; lam_chain::Vector{MiniAOT.Seg}; mu_stage::Vector{MiniAOT.Seg}")
         pr("        res_copy::Vector{MiniAOT.Seg}; res_prod::Vector{MiniAOT.Seg}; ccopy::Vector{MiniAOT.Seg}")
         pr("        cmul1::Vector{MiniAOT.Seg}; cmul2::Vector{MiniAOT.Seg}; amul::Vector{MiniAOT.Seg}; hmul::Vector{MiniAOT.Seg}")
-        pr("        r1::MiniAOT.Seg; r1_pat::MiniAOT.Buffer{Int}; r1_qptr::MiniAOT.Buffer{Int}; r1_pslot::MiniAOT.Buffer{Int}")
-        pr("        r1_slot::MiniAOT.Buffer{Int}; r1_ptr::MiniAOT.Buffer{Int}; r1_res::MiniAOT.Buffer{Int}")
+        pr("        r1_res::MiniAOT.Buffer{Int}; r1_col::MiniAOT.Buffer{Int}; r1_rv::MiniAOT.Buffer{Float64}")
+        pr("        r1_incmu::MiniAOT.Buffer{Int}; r1_incbase::MiniAOT.Buffer{Int}; r1_inca::MiniAOT.Buffer{Int}; r1_rrptr::MiniAOT.Buffer{Int}; r1_rrcol::MiniAOT.Buffer{Int}")
+        pr("        r1_rrdst::MiniAOT.Buffer{Int}; r1_rrrow::MiniAOT.Buffer{Int}; r1_chrow::MiniAOT.Buffer{Int}; r1_chlo::MiniAOT.Buffer{Int}")
+        pr("        r1_chhi::MiniAOT.Buffer{Int}; r1_choff::MiniAOT.Buffer{Int}; r1_rchptr::MiniAOT.Buffer{Int}; r1_scratch::MiniAOT.Buffer{Float64}")
         pr("        θoff::Vector{Int}; o1base::Vector{Int}; o2base::Vector{Int}; nθ::Int")
         stfields = String[]
         for (k, st) in enumerate(stages)
@@ -444,8 +516,7 @@ function ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe
         pr("        _c(q) = MiniAOT.Seg(q.dst, q.src)")
         pr("        _p(q) = MiniAOT.Seg(q.dst, q.a, q.b)")
         pr("        _pc(q) = MiniAOT.Seg(q.dst, q.a, q.b, Vector{Float64}(q.c))")
-        pr("        pat, qptr, pslot = ExaModels.rank1_tables(sh)")
-        pr("        pp = sortperm(sh.pat_dst)   # the order MiniAOT.Seg puts the table entries in")
+        pr("        ch = ExaModels.rank1_chunks(sh)")
         pr("        _B(k) = MiniAOT.Buffer{Float64}(k)")
         pr("        return BUF_$(p)_T(")
         pr("            _B(P.n_stage_ext), _B(P.n_res), _B(P.n_cons_ext), _B(P.n_hess_ext), _B(P.n_C), _B(P.nθ), _B(P.nθ), _B(P.nvar + P.nθ),")
@@ -453,8 +524,10 @@ function ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe
         pr("            MiniAOT.Seg[_p(q) for q in P.grad_chain], MiniAOT.Seg[_p(q) for q in P.lam_chain], MiniAOT.Seg[_c(q) for q in P.mu_stage],")
         pr("            MiniAOT.Seg[_c(q) for q in P.res_copy], MiniAOT.Seg[_p(q) for q in P.res_prod], MiniAOT.Seg[_c(q) for q in P.ccopy],")
         pr("            MiniAOT.Seg[_p(q) for q in P.cmul1], MiniAOT.Seg[_p(q) for q in P.cmul2], MiniAOT.Seg[_pc(q) for q in P.amul], MiniAOT.Seg[_pc(q) for q in P.hmul],")
-        pr("            MiniAOT.Seg(sh.pat_dst, sh.pat_a, sh.pat_b), MiniAOT.Buffer(pat[pp]), MiniAOT.Buffer(qptr), MiniAOT.Buffer(pslot),")
-        pr("            MiniAOT.Buffer(sh.rk_slot), MiniAOT.Buffer(sh.rk_ptr), MiniAOT.Buffer(sh.rk_res),")
+        pr("            MiniAOT.Buffer(sh.rk_res), MiniAOT.Buffer(sh.rk_col), MiniAOT.Buffer{Float64}(length(sh.rk_res)),")
+        pr("            MiniAOT.Buffer(sh.rk_slot[sh.inc_k]), MiniAOT.Buffer(sh.rk_ptr[sh.inc_k] .- 1), MiniAOT.Buffer(sh.inc_a), MiniAOT.Buffer(sh.rr_ptr), MiniAOT.Buffer(sh.rr_col),")
+        pr("            MiniAOT.Buffer(sh.rr_dst), MiniAOT.Buffer(ch.rr_row), MiniAOT.Buffer(ch.ch_row), MiniAOT.Buffer(ch.ch_lo),")
+        pr("            MiniAOT.Buffer(ch.ch_hi), MiniAOT.Buffer(ch.ch_off), MiniAOT.Buffer(ch.rch_ptr), MiniAOT.Buffer{Float64}(ch.nscratch),")
         pr("            P.θoff, P.o1base, P.o2base, P.nθ", isempty(stfields) ? "" : ",")
         isempty(stfields) || pr("            ", join(stfields, ", "))
         pr("        )")
@@ -473,13 +546,19 @@ function ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe
         pr("                       MiniAOT.devptr(q.a), MiniAOT.devptr(q.b), MiniAOT.devptr(q.c), q.ne, A, An, B, Bn, mode)")
         pr("    end")
         pr("    function _rank1_$p(y, yn, bf)")
-        pr("        q = bf.r1")
-        pr("        q.ns == 0 && return nothing")
-        pr("        MiniAOT.launch(KERNELS_$p.rank1, q.ns, y, yn, MiniAOT.devptr(q.dstu), MiniAOT.devptr(q.ptr), q.ns,")
-        pr("                       MiniAOT.devptr(q.a), MiniAOT.devptr(q.b), MiniAOT.devptr(bf.r1_pat), q.ne,")
-        pr("                       MiniAOT.devptr(bf.r1_qptr), length(bf.r1_qptr), MiniAOT.devptr(bf.r1_pslot), length(bf.r1_pslot),")
-        pr("                       MiniAOT.devptr(bf.r1_slot), MiniAOT.devptr(bf.r1_ptr), length(bf.r1_slot), MiniAOT.devptr(bf.r1_res), length(bf.r1_res),")
-        pr("                       MiniAOT.devptr(bf.res), length(bf.res), MiniAOT.devptr(bf.abuf2), length(bf.abuf2))")
+        pr("        nch = length(bf.r1_chrow); nq = length(bf.r1_rrdst); nrow = length(bf.r1_rrptr) - 1")
+        pr("        nq == 0 && return nothing")
+        pr("        MiniAOT.launch(KERNELS_$p.rank1_gather, length(bf.r1_rv), MiniAOT.devptr(bf.r1_rv), length(bf.r1_rv),")
+        pr("                       MiniAOT.devptr(bf.res), length(bf.res), MiniAOT.devptr(bf.r1_res))")
+        pr("        MiniAOT.launch(KERNELS_$p.rank1_chunk, nch * $(RANK1_GROUP), MiniAOT.devptr(bf.r1_scratch), length(bf.r1_scratch),")
+        pr("                       MiniAOT.devptr(bf.r1_chrow), MiniAOT.devptr(bf.r1_chlo), MiniAOT.devptr(bf.r1_chhi), MiniAOT.devptr(bf.r1_choff), nch,")
+        pr("                       MiniAOT.devptr(bf.r1_incmu), MiniAOT.devptr(bf.r1_incbase), MiniAOT.devptr(bf.r1_inca), length(bf.r1_inca),")
+        pr("                       MiniAOT.devptr(bf.r1_col), MiniAOT.devptr(bf.r1_rv), length(bf.r1_rv),")
+        pr("                       MiniAOT.devptr(bf.r1_rrptr), MiniAOT.devptr(bf.r1_rrcol), nrow, nq,")
+        pr("                       MiniAOT.devptr(bf.abuf2), length(bf.abuf2))")
+        pr("        MiniAOT.launch(KERNELS_$p.rank1_sum, nq, y, yn, MiniAOT.devptr(bf.r1_rrrow), MiniAOT.devptr(bf.r1_rrptr),")
+        pr("                       MiniAOT.devptr(bf.r1_rrdst), nq, nrow, MiniAOT.devptr(bf.r1_rchptr), MiniAOT.devptr(bf.r1_choff), nch,")
+        pr("                       MiniAOT.devptr(bf.r1_scratch), length(bf.r1_scratch))")
         pr("    end")
     end
     pr("    _dev_$p(ptr::Ptr{Cdouble}) = reinterpret(Core.LLVMPtr{Float64,1}, ptr)")
