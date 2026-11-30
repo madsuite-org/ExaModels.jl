@@ -37,25 +37,33 @@ struct SegProdC{VI, VT}
     plan::SegPlan{VI, VT}
 end
 
-# Sum-slot curvature μ·∇v∇vᵀ (see `SubexprHess`): one workitem per Hessian
-# destination walks the support-table entries that target it and, for each,
-# every slot sharing that support.  Per-slot data stays shared with the host
-# layout, so device storage scales with the distinct supports, not with the
-# number of (slot, pair) contributions.
-struct SegRank1{VI, VT}
-    dstu::VI         # per destination: its table entries are a segment of `plan`
-    a::VI            # per table entry: positions within a slot's segment
-    b::VI
-    pat::VI          # per table entry: its support table
-    pslot_ptr::VI    # per support table: the slots that use it
-    pslot::VI
-    rk_slot::VI
-    rk_ptr::VI
+# Sum-slot curvature μ·∇v∇vᵀ (see `SubexprHess`), organized by Hessian row.
+# Pass 1: one workitem per chunk of a row's slot entries writes the chunk's
+# partial row (the row's rank-1 destinations) into its own `scratch` segment.
+# Pass 2: one workitem per destination sums the partial rows of its row.  Each
+# workitem owns its writes, so no atomics are needed, and storage is the slots'
+# resolved entries plus one scratch value per (chunk, destination of its row).
+struct Rank1Rows{VI, VT}
     rk_res::VI
-    plan::SegPlan{VI, VT}
+    rk_col::VI
+    inc_mu::VI       # per row entry, in chunk order: its slot's μ index, segment base and position a
+    inc_base::VI
+    inc_a::VI
+    rv::VT           # res gathered in slot order (rv[i] = res[rk_res[i]]), refreshed per evaluation
+    rr_ptr::VI       # per row: its destinations, ascending column
+    rr_col::VI
+    rr_dst::VI
+    rr_row::VI       # per destination: its row
+    ch_row::VI       # per chunk: row, entry range (into inc), scratch offset (0-based)
+    ch_lo::VI
+    ch_hi::VI
+    ch_off::VI
+    rch_ptr::VI      # per row: its chunks
+    scratch::VT
 end
 
 _seg_isempty(s) = isempty(s.dstu)
+_seg_isempty(s::Rank1Rows) = isempty(s.rr_dst)
 
 _segment_perm(dst::Vector{Int}) = ExaModels.segment_by_dst(dst)
 
@@ -79,16 +87,116 @@ function _seg_prodc(x0, dst::Vector{Int}, a::Vector{Int}, b::Vector{Int}, c::Vec
     )
 end
 function _seg_rank1(x0, sh)
-    pat, pslot_ptr, pslot = ExaModels.rank1_tables(sh)
-    p, dstu, ptr = _segment_perm(sh.pat_dst)
-    return SegRank1(
-        _dev(x0, dstu), _dev(x0, sh.pat_a[p]), _dev(x0, sh.pat_b[p]),
-        _dev(x0, pat[p]), _dev(x0, pslot_ptr), _dev(x0, pslot),
-        _dev(x0, sh.rk_slot), _dev(x0, sh.rk_ptr), _dev(x0, sh.rk_res),
-        _dev_plan(x0, ptr),
+    ch = ExaModels.rank1_chunks(sh)
+    return Rank1Rows(
+        _dev(x0, sh.rk_res), _dev(x0, sh.rk_col),
+        _dev(x0, sh.rk_slot[sh.inc_k]), _dev(x0, sh.rk_ptr[sh.inc_k] .- 1), _dev(x0, sh.inc_a),
+        similar(x0, length(sh.rk_res)),
+        _dev(x0, sh.rr_ptr), _dev(x0, sh.rr_col), _dev(x0, sh.rr_dst), _dev(x0, ch.rr_row),
+        _dev(x0, ch.ch_row), _dev(x0, ch.ch_lo), _dev(x0, ch.ch_hi), _dev(x0, ch.ch_off),
+        _dev(x0, ch.rch_ptr), similar(x0, ch.nscratch),
     )
 end
 
+const RANK1_GROUP = 256
+const RANK1_SPAN = 1024     # rows whose column span fits keep their partial row in local memory
+
+@kernel function krank1_gather(rv, @Const(res), @Const(rk_res))
+    i = @index(Global)
+    @inbounds rv[i] = res[rk_res[i]]
+end
+
+# One workgroup per chunk.  The group walks the chunk's slot entries in order;
+# for each, its workitems split the pair positions b ≤ a.  The columns of one slot
+# are distinct, so within a slot every workitem writes its own entry, and the
+# barrier after each slot keeps slots from overlapping.  When the row's columns
+# span at most RANK1_SPAN, the partial row and a column → position map live in
+# local memory; otherwise the group works on its global scratch segment and finds
+# positions by search.
+@kernel function krank1_chunk(
+        scratch, @Const(ch_row), @Const(ch_lo), @Const(ch_hi), @Const(ch_off),
+        @Const(inc_mu), @Const(inc_base), @Const(inc_a), @Const(rk_col), @Const(rv),
+        @Const(rr_ptr), @Const(rr_col), @Const(abuf2),
+    )
+    g = @index(Group, Linear)
+    l = @index(Local, Linear)
+    G = RANK1_GROUP
+    sc = @localmem eltype(scratch) (RANK1_SPAN,)
+    pos = @localmem Int32 (RANK1_SPAN,)
+    @inbounds begin
+        r = ch_row[g]
+        lo = rr_ptr[r]
+        hi = rr_ptr[r + 1] - 1
+        off = ch_off[g] + 1 - lo
+        c0 = rr_col[lo]
+        loc = r - c0 < RANK1_SPAN
+        p = lo + l - 1
+        while p <= hi
+            if loc
+                sc[p - lo + 1] = zero(eltype(scratch))
+                pos[rr_col[p] - c0 + 1] = Int32(p - lo + 1)
+            else
+                scratch[off + p] = zero(eltype(scratch))
+            end
+            p += G
+        end
+    end
+    @synchronize
+    for t in ch_lo[g]:ch_hi[g]
+        @inbounds begin
+            μ = abuf2[inc_mu[t]]
+            if !iszero(μ)
+                base = inc_base[t]
+                a = inc_a[t]
+                va = μ * rv[base + a]
+                b = l
+                while b <= a
+                    c = rk_col[base + b]
+                    v = va * rv[base + b]
+                    if loc
+                        sc[pos[c - c0 + 1]] += v
+                    else
+                        scratch[off + ExaModels.rank1_seek(rr_col, lo, hi, c)] += v
+                    end
+                    b += G
+                end
+            end
+        end
+        @synchronize
+    end
+    @inbounds if loc
+        p = lo + l - 1
+        while p <= hi
+            scratch[off + p] = sc[p - lo + 1]
+            p += G
+        end
+    end
+end
+
+@kernel function krank1_sum(y, @Const(rr_row), @Const(rr_ptr), @Const(rr_dst), @Const(rch_ptr), @Const(ch_off), @Const(scratch))
+    e = @index(Global)
+    @inbounds begin
+        r = rr_row[e]
+        j = e - rr_ptr[r] + 1
+        acc = zero(eltype(y))
+        for c in rch_ptr[r]:(rch_ptr[r + 1] - 1)
+            acc += scratch[ch_off[c] + j]
+        end
+        y[rr_dst[e]] += acc
+    end
+end
+
+function _run!(backend, s::Rank1Rows, y, res, abuf2)
+    _seg_isempty(s) && return true
+    krank1_gather(backend)(s.rv, res, s.rk_res; ndrange = length(s.rk_res))
+    krank1_chunk(backend)(
+        s.scratch, s.ch_row, s.ch_lo, s.ch_hi, s.ch_off, s.inc_mu, s.inc_base, s.inc_a,
+        s.rk_col, s.rv, s.rr_ptr, s.rr_col, abuf2;
+        ndrange = length(s.ch_row) * RANK1_GROUP, workgroupsize = RANK1_GROUP,
+    )
+    krank1_sum(backend)(y, s.rr_row, s.rr_ptr, s.rr_dst, s.rch_ptr, s.ch_off, s.scratch; ndrange = length(s.rr_dst))
+    return true
+end
 # The programs as segmented reductions; `args` starts with the destinations.
 struct _SegCopyOp end                       # y[dstu[d]] += Σ S[src]
 @inline _segterm(::_SegCopyOp, l, (dstu, src, S)) = @inbounds S[src[l]]
@@ -96,33 +204,9 @@ struct _SegProdOp end                       # y[dstu[d]] += Σ A[a] * B[b]
 @inline _segterm(::_SegProdOp, l, (dstu, a, b, A, B)) = @inbounds A[a[l]] * B[b[l]]
 struct _SegProdCOp end                      # y[dstu[d]] += Σ c * A[a] * B[b]
 @inline _segterm(::_SegProdCOp, l, (dstu, a, b, c, A, B)) = @inbounds c[l] * A[a[l]] * B[b[l]]
-struct _SegRank1Op end
-@inline function _segterm(::_SegRank1Op, l, (dstu, a, b, pat, pslot_ptr, pslot, rk_slot, rk_ptr, rk_res, res, abuf2))
-    acc = zero(eltype(res))
-    @inbounds begin
-        q = pat[l]
-        ea = a[l]
-        eb = b[l]
-        for t in pslot_ptr[q]:(pslot_ptr[q + 1] - 1)
-            k = pslot[t]
-            μ = abuf2[rk_slot[k]]
-            base = rk_ptr[k] - 1
-            v = μ * res[rk_res[base + ea]] * res[rk_res[base + eb]]
-            acc += ifelse(iszero(μ), zero(v), v)
-        end
-    end
-    return acc
-end
-const _ScatterOp = Union{_SegCopyOp, _SegProdOp, _SegProdCOp, _SegRank1Op}
+const _ScatterOp = Union{_SegCopyOp, _SegProdOp, _SegProdCOp}
 @inline _segput!(::_ScatterOp, y, s, ptr, acc, args) = @inbounds y[first(args)[s]] += acc
 
-function _run!(backend, s::SegRank1, y, res, abuf2)
-    _seg_isempty(s) && return true
-    return _seg_reduce!(
-        backend, y, _SegRank1Op(), s.plan,
-        (s.dstu, s.a, s.b, s.pat, s.pslot_ptr, s.pslot, s.rk_slot, s.rk_ptr, s.rk_res, res, abuf2),
-    )
-end
 function _run!(backend, s::SegCopy, y, S)
     _seg_isempty(s) && return true
     return _seg_reduce!(backend, y, _SegCopyOp(), s.plan, (s.dstu, s.src, S))
@@ -301,7 +385,7 @@ struct SubexprKA{T, VT <: AbstractVector{T}, VI}
     cmul2::Vector{SegProd{VI, VT}}             # rank-1 phase
     amul::Vector{SegProdC{VI, VT}}
     hmul::Vector{SegProdC{VI, VT}}
-    rank1::SegRank1{VI, VT}                    # hess += μ·∇v∇vᵀ of sum slots (after the sweep)
+    rank1::Rank1Rows{VI, VT}                   # hess += μ·∇v∇vᵀ of sum slots (after the sweep)
     hess_copy::SegCopy{VI, VT}
     hess_vals::VT                          # composed Hessian values (hprod scratch)
     hprod::SegProd{VI, VT}                     # Hv += hess_vals·v over the symmetric COO
