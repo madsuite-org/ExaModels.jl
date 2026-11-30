@@ -1154,8 +1154,8 @@ module ExaModelsCompilerTest
                 d = il(CNLPLib.CNLPModel, lib; prefix = "orc", device = :cuda)
                 X = il(CUDA.CuArray, x)
                 @test il(NLPModels.obj, d, X) ≈ NLPModels.obj(ref, x)
-                @test Array(il(NLPModels.grad, d, X)) ≈ NLPModels.grad(ref, x)
-                @test Array(il(NLPModels.hess_coord, d, X, il(CUDA.CuArray, y))) ≈ NLPModels.hess_coord(ref, x, y)
+                @test il(Array, il(NLPModels.grad, d, X)) ≈ NLPModels.grad(ref, x)
+                @test il(Array, il(NLPModels.hess_coord, d, X, il(CUDA.CuArray, y))) ≈ NLPModels.hess_coord(ref, x, y)
             end
         end
     end
