@@ -1151,7 +1151,7 @@ module ExaModelsCompilerTest
             if cuda
                 CUDA = Base.invokelatest(getglobal, Main, :CUDA)
                 il = Base.invokelatest
-                d = il(CNLPLib.CNLPModel, lib; prefix = "orc", backend = il(CUDA.CUDABackend))
+                d = il(CNLPLib.CNLPModel, lib; prefix = "orc", device = :cuda)
                 X = il(CUDA.CuArray, x)
                 @test il(NLPModels.obj, d, X) ≈ NLPModels.obj(ref, x)
                 @test Array(il(NLPModels.grad, d, X)) ≈ NLPModels.grad(ref, x)
