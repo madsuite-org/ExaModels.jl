@@ -1149,7 +1149,7 @@ module ExaModelsCompilerTest
             @test NLPModels.grad(h, x) ≈ NLPModels.grad(ref, x)
             @test NLPModels.hess_coord(h, x, y) ≈ NLPModels.hess_coord(ref, x, y)
             if cuda
-                CUDA = Main.CUDA
+                CUDA = Base.invokelatest(getglobal, Main, :CUDA)
                 il = Base.invokelatest
                 d = il(CNLPLib.CNLPModel, lib; prefix = "orc", backend = il(CUDA.CUDABackend))
                 X = il(CUDA.CuArray, x)
