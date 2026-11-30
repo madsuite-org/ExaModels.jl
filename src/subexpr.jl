@@ -900,6 +900,7 @@ struct SubexprHess{T}
     rr_ptr::Vector{Int}        # per x-row r: its rank-1 destinations, ascending column
     rr_col::Vector{Int}
     rr_dst::Vector{Int}        # Hessian index of (r, rr_col)
+    rk_acc::Vector{T}          # host scratch: one x-row, indexed by column
     hess_copy_dst::Vector{Int} # hess[dst] += hess_ext[src]  (direct xx)
     hess_copy_src::Vector{Int}
     rows::Vector{Int}
@@ -1126,6 +1127,7 @@ function _build_subexpr_hess(::Type{T}, stages::Tuple, objs, cons, nnzh_ext, loc
         rr_ptr,
         rr_col,
         rr_dst,
+        _zeros(T, length(inc_ptr) - 1),
         hess_copy_dst,
         hess_copy_src,
         rows,
@@ -1166,9 +1168,8 @@ end
 # entries no later program reads.  A zero μ skips the slot, so a switched-off
 # slot contributes nothing even where its resolved gradient is not finite.
 function _hess_rank1!(sh::SubexprHess, res, abuf2, hess)
+    acc = sh.rk_acc
     @inbounds for r in 1:(length(sh.inc_ptr) - 1)
-        lo = sh.rr_ptr[r]
-        hi = sh.rr_ptr[r + 1] - 1
         for t in sh.inc_ptr[r]:(sh.inc_ptr[r + 1] - 1)
             k = sh.inc_k[t]
             μ = abuf2[sh.rk_slot[k]]
@@ -1176,11 +1177,14 @@ function _hess_rank1!(sh::SubexprHess, res, abuf2, hess)
             base = sh.rk_ptr[k] - 1
             a = sh.inc_a[t]
             va = μ * res[sh.rk_res[base + a]]
-            p = lo
             for b in 1:a
-                p = rank1_seek(sh.rr_col, p, hi, sh.rk_col[base + b])
-                hess[sh.rr_dst[p]] += va * res[sh.rk_res[base + b]]
+                acc[sh.rk_col[base + b]] += va * res[sh.rk_res[base + b]]
             end
+        end
+        for p in sh.rr_ptr[r]:(sh.rr_ptr[r + 1] - 1)
+            c = sh.rr_col[p]
+            hess[sh.rr_dst[p]] += acc[c]
+            acc[c] = zero(eltype(acc))
         end
     end
     return nothing
