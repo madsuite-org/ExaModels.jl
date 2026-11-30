@@ -1120,6 +1120,42 @@ module ExaModelsCompilerTest
                 @test res.solution ≈ fill(2.0, N) atol = 1.0e-5
             end
         end
+
+        # An oracle's callbacks are Julia functions the library carries. On the host they are
+        # called like any other code; on the device tier there is no kernel form of them, so
+        # the device callbacks copy x to the host and evaluate there.
+        @testset "a model with an oracle compiles, host and device" begin
+            c = ExaCore(Float64; concrete = Val(true))
+            @add_var(c, x, 3; start = [0.5, -0.3, 1.2])
+            @add_obj(c, x[i]^2 for i in 1:3)
+            c = objective(
+                c, ScalarNonlinearOracle(;
+                    nvar = 3, f = RecipeKernels.oracle_f, grad! = RecipeKernels.oracle_grad!,
+                    hess! = RecipeKernels.oracle_hess!, hess_rows = [1, 2, 3], hess_cols = [1, 2, 2],
+                    adapt = Val(true),
+                )
+            )
+            ref = ExaModel(c)
+            x = [0.3, -0.7, 1.9]; y = Float64[]
+            # The device leg needs a CUDA GPU and CUDACore, GPUCompiler and CUDA in the
+            # environment; set EXAMODELSCOMPILER_TEST_CUDA=1 to run it.
+            cuda = get(ENV, "EXAMODELSCOMPILER_TEST_CUDA", "") == "1"
+            cuda && @eval Main using CUDACore, GPUCompiler, CUDA
+            r = compile_library(joinpath(OUT, "orc"), :orc => c; device = cuda ? :cuda : :cpu)
+            lib = CNLPLib.load(r.libpath)
+            h = CNLPLib.CNLPModel(lib; prefix = r.prefix)
+            @test NLPModels.obj(h, x) ≈ NLPModels.obj(ref, x)
+            @test NLPModels.grad(h, x) ≈ NLPModels.grad(ref, x)
+            @test NLPModels.hess_coord(h, x, y) ≈ NLPModels.hess_coord(ref, x, y)
+            if cuda
+                CUDA = Main.CUDA
+                d = CNLPLib.CNLPModel(lib; prefix = r.prefix, backend = CUDA.CUDABackend())
+                X = CUDA.CuArray(x)
+                @test NLPModels.obj(d, X) ≈ NLPModels.obj(ref, x)
+                @test Array(NLPModels.grad(d, X)) ≈ NLPModels.grad(ref, x)
+                @test Array(NLPModels.hess_coord(d, X, CUDA.CuArray(y))) ≈ NLPModels.hess_coord(ref, x, y)
+            end
+        end
     end
 
 end # module
