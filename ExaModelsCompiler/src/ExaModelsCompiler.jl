@@ -331,7 +331,7 @@ compiling.
 device-pointer callbacks `P_obj_d`, `P_grad_d`, `P_cons_d`, `P_jac_d`, `P_hess_d`. The
 kernels are compiled to PTX here and take the problem size as an argument; at run time
 the library needs only the NVIDIA driver. The CPU entry points are unchanged. Models
-with buffered subexpressions are refused.
+with buffered subexpressions are evaluated on the device too.
 
 ## Several models in one library
 
@@ -759,8 +759,10 @@ function _probe_reports(s::ModelSpec, probe)
         r === nothing && continue
         out = try
             k == "instance" ? r.fun(s.field.example, probe) :
-                r.fun(s.field.example, probe, copy(probe.meta.x0), zeros(nc), zeros(nv), zeros(nv);
-                      objective = NaN, status = "probe")
+                r.fun(
+                    s.field.example, probe, copy(probe.meta.x0), zeros(nc), zeros(nv), zeros(nv);
+                    objective = NaN, status = "probe"
+                )
         catch err
             throw(ArgumentError("`$(s.prefix)`: the $k report failed on the example instance: " * sprint(showerror, err)))
         end
@@ -1525,12 +1527,12 @@ function _instantiation_source(p::AbstractString, bm::BuilderModel)
         (
             "        (" *
                 join(
-                    (
-                        "length(B.$(f.name)_$(c.first)) == length(B.$(f.name)_$(first(f.columns).first))"
+                (
+                    "length(B.$(f.name)_$(c.first)) == length(B.$(f.name)_$(first(f.columns).first))"
                         for c in f.columns[2:end]
-                    ),
-                    " && ",
-                ) *
+                ),
+                " && ",
+            ) *
                 ") || return Int64(0)\n"
                 for f in fields if f.kind == "table" && length(f.columns) > 1
         ),
@@ -2138,30 +2140,30 @@ function _reports_source(p::AbstractString, s)
                 return Int64(n)
     """
     inst = s.report_instance === nothing ? "            return Int64(0)\n" : """
-            try
-                txt = $(s.report_instance.call)(ARGIN_$p[Int(id)], MODELS_$p[Int(id)])
-    $copyout        catch
-                return Int64(0)
-            end
-    """
+                try
+                    txt = $(s.report_instance.call)(ARGIN_$p[Int(id)], MODELS_$p[Int(id)])
+        $copyout        catch
+                    return Int64(0)
+                end
+        """
     sol = s.report_solution === nothing ? "            return Int64(0)\n" : """
-            try
-                m = MODELS_$p[Int(id)]
-                nv = Int(m.meta.nvar)
-                nc = Int(m.meta.ncon)
-                st = status == Ptr{Cchar}(0) ? "" : unsafe_string(status)
-                # cnlp multipliers -> NLPModels convention (negated for maximization)
-                sg = m.meta.minimize ? 1.0 : -1.0
-                txt = $(s.report_solution.call)(
-                    ARGIN_$p[Int(id)], m,
-                    copy(unsafe_wrap(Array, x, nv)), sg .* unsafe_wrap(Array, y, nc),
-                    sg .* unsafe_wrap(Array, zl, nv), sg .* unsafe_wrap(Array, zu, nv);
-                    objective = Float64(objective), status = st,
-                )
-    $copyout        catch
-                return Int64(0)
-            end
-    """
+                try
+                    m = MODELS_$p[Int(id)]
+                    nv = Int(m.meta.nvar)
+                    nc = Int(m.meta.ncon)
+                    st = status == Ptr{Cchar}(0) ? "" : unsafe_string(status)
+                    # cnlp multipliers -> NLPModels convention (negated for maximization)
+                    sg = m.meta.minimize ? 1.0 : -1.0
+                    txt = $(s.report_solution.call)(
+                        ARGIN_$p[Int(id)], m,
+                        copy(unsafe_wrap(Array, x, nv)), sg .* unsafe_wrap(Array, y, nc),
+                        sg .* unsafe_wrap(Array, zl, nv), sg .* unsafe_wrap(Array, zu, nv);
+                        objective = Float64(objective), status = st,
+                    )
+        $copyout        catch
+                    return Int64(0)
+                end
+        """
     return """
         # ── reports of `$p` ──────────────────────────────────────────────────────
         Base.@ccallable function $(p)_report_instance(id::Int64, buf::Ptr{UInt8}, cap::Int64)::Int64
