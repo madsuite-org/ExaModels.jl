@@ -1049,6 +1049,11 @@ const _SIMDSet = Union{
 }
 
 MOI.supports_incremental_interface(::SIMDNonlinearModel) = true
+
+function MOI.copy_to(dest::SIMDNonlinearModel, src::MOI.ModelLike)
+    return MOI.Utilities.default_copy_to(dest, src)
+end
+
 MOI.add_variable(model::SIMDNonlinearModel) = MOI.add_variable(model.variables)
 MOI.is_valid(model::SIMDNonlinearModel, x::MOI.VariableIndex) =
     MOI.is_valid(model.variables, x)
