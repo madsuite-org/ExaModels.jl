@@ -14,10 +14,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  # Remove this override once NLPModelsJuMP releases custom AD backend support.
-  NLPMODELSJUMP_REV: 1ac0442f1af031cd8646bbdd3b545aef704bb7ac
-
 jobs:
   github:
     runs-on: ${{ matrix.os }}
@@ -44,7 +40,6 @@ jobs:
         run: |
           julia --startup-file=no --color=yes --code-coverage=user --project=./test -e '
             using Pkg
-            Pkg.add(PackageSpec(name="NLPModelsJuMP", rev=ENV["NLPMODELSJUMP_REV"]))
             Pkg.develop(path=".")
             Pkg.instantiate()
             include("test/runtests.jl")'
@@ -92,7 +87,6 @@ jobs:
           using Pkg
           Pkg.Registry.update()
           ${{ matrix.backend == 'pocl' && 'Pkg.add(["OpenCL", "pocl_jll"])' || '' }}
-          Pkg.add(PackageSpec(name="NLPModelsJuMP", rev=ENV["NLPMODELSJUMP_REV"]))
           Pkg.develop(path=".")
           Pkg.instantiate()'
     - name: Run tests
@@ -164,7 +158,6 @@ jobs:
           # AMDGPU 2.12 cannot load HIP on the gfx906 runners (could not load symbol
           # "hipDeviceGet"); 2.11 works there.
           b == "AMDGPU" ? Pkg.add(name = b, version = "2.11") : Pkg.add(b)
-          Pkg.add(PackageSpec(name="NLPModelsJuMP", rev=ENV["NLPMODELSJUMP_REV"]))
           Pkg.develop(path=".")
           Pkg.instantiate()'
     - name: Run tests
@@ -223,7 +216,6 @@ jobs:
             using Pkg
             Pkg.Registry.update()
             Pkg.add("Metal")
-            Pkg.add(PackageSpec(name="NLPModelsJuMP", rev=ENV["NLPMODELSJUMP_REV"]))
             Pkg.develop(path=".")
             Pkg.instantiate()'
       - name: Show platform info
