@@ -1023,6 +1023,10 @@ module ExaModelsCompilerTest
                         sep = Sys.iswindows() ? ";" : ":"     # PATH separator, not ':' everywhere
                         env["PYTHONPATH"] =
                             pysrc * (haskey(env, "PYTHONPATH") ? sep * env["PYTHONPATH"] : "")
+                        # an unbundled library on Windows finds libjulia.dll on PATH only
+                        if Sys.iswindows()
+                            env["PATH"] = Sys.BINDIR * sep * get(env, "PATH", "")
+                        end
                         run(setenv(`$py $script $(pylib) $(pyprefix) $N $outfile`, env))
 
                         vals = Dict{String, Vector{Float64}}()
