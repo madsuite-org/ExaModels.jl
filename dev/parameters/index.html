@@ -51,7 +51,7 @@ c_param = ExaCore(concrete = Val(true))</code></pre><pre><code class="nohighligh
                                                      nln_nnzj: ( 70.00% sparsity)   24    
 
 </code></pre><p>Solve with original parameters:</p><pre><code class="language-julia hljs">result1 = ipopt(m_param)
-println(&quot;Original objective: $(result1.objective)&quot;)</code></pre><pre><code class="nohighlight hljs">This is Ipopt version 3.14.19, running with linear solver MUMPS 5.9.0.
+println(&quot;Original objective: $(result1.objective)&quot;)</code></pre><pre><code class="nohighlight hljs">This is Ipopt version 3.14.20, running with linear solver MUMPS 5.9.1.
 
 Number of nonzeros in equality constraint Jacobian...:       24
 Number of nonzeros in inequality constraint Jacobian.:        0
@@ -94,13 +94,13 @@ Number of inequality constraint evaluations          = 0
 Number of equality constraint Jacobian evaluations   = 7
 Number of inequality constraint Jacobian evaluations = 0
 Number of Lagrangian Hessian evaluations             = 6
-Total seconds in IPOPT                               = 0.385
+Total seconds in IPOPT                               = 0.426
 
 EXIT: Optimal Solution Found.
 Original objective: 6.232458632437463
 </code></pre><p>Now change the penalty coefficient and solve again. A model owns its parameter values from the moment it is built, so the update goes to the model — the core stays the blueprint it was:</p><pre><code class="language-julia hljs">set_value!(m_param, θ, [200.0, 1.0])  # Double the penalty coefficient
 result2 = ipopt(m_param)
-println(&quot;Modified penalty objective: $(result2.objective)&quot;)</code></pre><pre><code class="nohighlight hljs">This is Ipopt version 3.14.19, running with linear solver MUMPS 5.9.0.
+println(&quot;Modified penalty objective: $(result2.objective)&quot;)</code></pre><pre><code class="nohighlight hljs">This is Ipopt version 3.14.20, running with linear solver MUMPS 5.9.1.
 
 Number of nonzeros in equality constraint Jacobian...:       24
 Number of nonzeros in inequality constraint Jacobian.:        0
@@ -149,7 +149,7 @@ EXIT: Optimal Solution Found.
 Modified penalty objective: 8.647439751691497
 </code></pre><p>Try a different offset parameter:</p><pre><code class="language-julia hljs">set_value!(m_param, θ, [200.0, 0.5])  # Change the offset in the objective
 result3 = ipopt(m_param)
-println(&quot;Modified offset objective: $(result3.objective)&quot;)</code></pre><pre><code class="nohighlight hljs">This is Ipopt version 3.14.19, running with linear solver MUMPS 5.9.0.
+println(&quot;Modified offset objective: $(result3.objective)&quot;)</code></pre><pre><code class="nohighlight hljs">This is Ipopt version 3.14.20, running with linear solver MUMPS 5.9.1.
 
 Number of nonzeros in equality constraint Jacobian...:       24
 Number of nonzeros in inequality constraint Jacobian.:        0
@@ -196,4 +196,4 @@ Total seconds in IPOPT                               = 0.002
 
 EXIT: Optimal Solution Found.
 Modified offset objective: 8.845162987294774
-</code></pre><hr/><p><em>This page was generated using <a href="https://github.com/fredrikekre/Literate.jl">Literate.jl</a>.</em></p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../gpu/">« CPU and GPU acceleration</a><a class="docs-footer-nextpage" href="../develop/">Developing Extensions »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Tuesday 1 December 2026 01:32">Tuesday 1 December 2026</span>. Using Julia version 1.13.4.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+</code></pre><hr/><p><em>This page was generated using <a href="https://github.com/fredrikekre/Literate.jl">Literate.jl</a>.</em></p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../gpu/">« CPU and GPU acceleration</a><a class="docs-footer-nextpage" href="../develop/">Developing Extensions »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Friday 4 December 2026 15:08">Friday 4 December 2026</span>. Using Julia version 1.13.4.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
