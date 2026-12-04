@@ -161,13 +161,14 @@ Julia on the consumer's side.
 | Python (`cnlplib`), C | works | works |
 | Julia (`CNLPLib.jl`) | works on Linux; refused elsewhere | works |
 
-!!! warning "Windows"
-    `juliac` implements runtime privatization for Linux and macOS only — on
-    Windows `privatize_libjulia!` warns "not implemented for this OS" and does
-    nothing. A library compiled there therefore keeps the standard `libjulia`
-    soname and **cannot be loaded back into Julia**, whatever `bundle` is set
-    to; it is still usable from Python and C, where the calling thread is
-    genuinely foreign.
+!!! note "Windows"
+    `juliac` implements runtime privatization for Linux and macOS only (on
+    Windows `privatize_libjulia!` warns "not implemented for this OS"). There,
+    `compile_library` privatizes a bundle itself, by renaming its runtime DLLs
+    (`libjulia.dll` to `<salt>julia.dll`, and so on) and every reference to
+    them, so a bundled library loads into Julia as on Linux and macOS. An
+    unbundled library keeps the standard `libjulia.dll` and works from Python
+    and C only.
 
 Privatizing is the part that matters, not bundling.  A
 `juliac` library links `libjulia`; `--trim` reduces the compiled *code*, not the
@@ -803,7 +804,7 @@ function _resolve_out(out::AbstractString, bundle::Bool)
     name = String(out[2:end])
     isempty(name) && throw(ArgumentError("`@` names a library — give one, like `@rosenrock`"))
     # CNLPMODELS_PATH: the variable's name before CNLPLib was renamed
-    dirs = filter(!isempty, split(get(ENV, "CNLPLIB_PATH", get(ENV, "CNLPMODELS_PATH", "")), ':'))
+    dirs = filter(!isempty, split(get(ENV, "CNLPLIB_PATH", get(ENV, "CNLPMODELS_PATH", "")), Sys.iswindows() ? ';' : ':'))
     isempty(dirs) && throw(
         ArgumentError(
             "`$out` names a library to install on the CNLPLib search path — " *
@@ -2433,6 +2434,46 @@ end
 
 const _DLEXT = Base.BinaryPlatforms.platform_dlext()
 
+# JuliaC privatizes a bundle's runtime on Linux and macOS only. On Windows the bundle keeps
+# libjulia.dll and libjulia-internal.dll under their own names, and the loader, which identifies a
+# module by its file name, binds a bundle loaded into a Julia process to that process's runtime:
+# the bundle's first call then aborts (jl_init_threadtls). Here the runtime is renamed in place:
+# each runtime DLL (libjulia.dll, libjulia-internal.dll, libjulia-codegen.dll) gets a 3-letter salt
+# for its "lib" prefix, and every occurrence of those file names in the bundle's binaries (in
+# import tables and as strings, in ASCII and in UTF-16) becomes the salted spelling. Only whole
+# file names are rewritten: "libjulia" alone is also part of exported symbols
+# (ijl_get_libjulia_internal_path). The name keeps its length, so no import table or string
+# table has to be rebuilt.
+function _privatize_windows!(outdir::AbstractString)
+    salt = String(rand(Random.RandomDevice(), 'a':'z', 3))
+    old, new = "libjulia", salt * "julia"
+    names = [old * s * ".dll" for s in ("", "-internal", "-codegen")]
+    utf16(x) = reinterpret(UInt8, collect(transcode(UInt16, x)))
+    pairs = [enc(n) => enc(new * n[(length(old) + 1):end]) for n in names, enc in (Vector{UInt8}, utf16)]
+    files = String[]
+    for (root, _, fs) in walkdir(outdir), f in fs
+        any(e -> endswith(lowercase(f), e), (".dll", ".exe")) && push!(files, joinpath(root, f))
+    end
+    for f in files
+        b = read(f)
+        changed = false
+        for (o, n) in pairs
+            i = 1
+            while (r = findnext(o, b, i)) !== nothing
+                b[r] .= n
+                changed = true
+                i = last(r) + 1
+            end
+        end
+        changed && write(f, b)
+    end
+    for f in files
+        base = basename(f)
+        lowercase(base) in names && mv(f, joinpath(dirname(f), new * base[(length(old) + 1):end]); force = true)
+    end
+    return salt
+end
+
 # ── bundled: carries a privatized runtime; loadable from anything ────────────
 function _link(::Val{true}, img, libname, outdir)
     # The bundle owns its directory: the bundler refuses to overwrite an
@@ -2472,6 +2513,7 @@ function _link(::Val{true}, img, libname, outdir)
         end
     )
 
+    Sys.iswindows() && _privatize_windows!(outdir)
     libroot = Sys.iswindows() ? "bin" : "lib"
     libpath = joinpath(outdir, libroot, "lib" * libname * "." * _DLEXT)
     isfile(libpath) || error("juliac produced no library at $libpath")

@@ -370,9 +370,7 @@ jobs:
 
   # ExaModelsCompiler compiles a model into a native shared library with juliac, so it
   # is platform-specific in a way the rest of the package is not. Not on GPU
-  # runners, where it is not expected to work yet, and not on Windows: juliac
-  # implements runtime privatization only for Linux and macOS, so a library
-  # compiled there cannot be loaded back into Julia (see `compile_library`).
+  # runners, where it is not expected to work yet.
   examodelscompiler:
     strategy:
       fail-fast: false
@@ -382,6 +380,10 @@ jobs:
             name: linux
           - runner: '"macos-latest"'
             name: macos
+          - runner: '"ubuntu-24.04-arm"'
+            name: linux-aarch64
+          - runner: '"windows-latest"'
+            name: windows
     name: examodelscompiler (${{ matrix.name }})
     runs-on: ${{ fromJSON(matrix.runner) }}
     steps:
@@ -402,13 +404,13 @@ jobs:
       # runner, which needs both. The test probes for a Python with numpy and
       # skips that leg when it finds none.
       - uses: julia-actions/cache@v2
-        if: matrix.name == 'macos'
+        if: matrix.name != 'linux'
       - uses: actions/setup-python@v5
-        if: matrix.name == 'macos'
+        if: matrix.name != 'linux'
         with:
           python-version: '3.12'
       - name: Install numpy
-        if: matrix.name == 'macos'
+        if: matrix.name != 'linux'
         run: python -m pip install numpy
       - name: Run ExaModelsCompiler tests
         env:
