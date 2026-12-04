@@ -804,7 +804,7 @@ function _resolve_out(out::AbstractString, bundle::Bool)
     name = String(out[2:end])
     isempty(name) && throw(ArgumentError("`@` names a library — give one, like `@rosenrock`"))
     # CNLPMODELS_PATH: the variable's name before CNLPLib was renamed
-    dirs = filter(!isempty, split(get(ENV, "CNLPLIB_PATH", get(ENV, "CNLPMODELS_PATH", "")), ':'))
+    dirs = filter(!isempty, split(get(ENV, "CNLPLIB_PATH", get(ENV, "CNLPMODELS_PATH", "")), Sys.iswindows() ? ';' : ':'))
     isempty(dirs) && throw(
         ArgumentError(
             "`$out` names a library to install on the CNLPLib search path — " *

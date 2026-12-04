@@ -27,6 +27,10 @@ module ExaModelsCompilerTest
     end
 
     const OUT = get(ENV, "EXAMODELSCOMPILER_TEST_OUT", joinpath(tempdir(), "examodelscompiler_test"))
+    # Libraries loaded back into this process: unbundled on Linux and macOS, where they share
+    # its runtime, and bundled on Windows, where an unbundled library's entry points abort on
+    # the first call (jl_init_threadtls).
+    const INPROC = (; bundle = Sys.iswindows())
 
     # A NAMED function in Main, for the argfun guard test: Main is its own
     # moduleroot, so only the package-ownership check refuses it. Defined here so
@@ -444,7 +448,8 @@ module ExaModelsCompilerTest
                     joinpath(OUT, "grid"),
                     :sized => (build(), 4),
                     :other => (build(), 6),
-                    :flat => fc,
+                    :flat => fc;
+                    INPROC...,
                 )
 
                 @test g.prefixes == ["sized", "other", "flat"]
@@ -757,6 +762,7 @@ module ExaModelsCompilerTest
                     :strd => (build(), RecipeKernels.parsed_args, "6"),
                     :lay => (pbuild(), 3);
                     writers = (:strd => (:summary => RecipeKernels.summary_writer,),),
+                    INPROC...,
                 )
                 @test sb.prefixes == ["structm", "knob", "dbl", "strd", "lay"]
                 slib = CNLPLib.load(sb.libpath)
@@ -1142,7 +1148,7 @@ module ExaModelsCompilerTest
             cuda = get(ENV, "EXAMODELSCOMPILER_TEST_CUDA", "") == "1"
             cuda && @eval Main using CUDACore, GPUCompiler, CUDA
             # loaded just above, so the extension's methods are newer than this function
-            r = Base.invokelatest(compile_library, joinpath(OUT, "orc"), :orc => c; device = cuda ? :cuda : :cpu)
+            r = Base.invokelatest(compile_library, joinpath(OUT, "orc"), :orc => c; device = cuda ? :cuda : :cpu, INPROC...)
             lib = CNLPLib.load(r.libpath)
             h = CNLPLib.CNLPModel(lib; prefix = "orc")
             @test NLPModels.obj(h, x) ≈ NLPModels.obj(ref, x)
