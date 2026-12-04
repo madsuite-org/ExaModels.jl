@@ -393,7 +393,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: madsuite-org/cnlplib-py
-          ref: windows
+          ref: master
           path: cnlplib-py
       - uses: julia-actions/setup-julia@v3
         with:
