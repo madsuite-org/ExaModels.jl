@@ -1,0 +1,22 @@
+name: xplat-probe
+on:
+  push:
+    branches: [xplat-cpu]
+  workflow_dispatch:
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: "1.13"
+      - name: Probe
+        run: julia --startup-file=no .github/xplat/probe.jl .
