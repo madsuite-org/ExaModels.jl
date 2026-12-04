@@ -5,6 +5,8 @@ import MathOptInterface as MOI
 
 function __init__()
     setglobal!(ExaModels, :Optimizer, Optimizer)
+    setglobal!(ExaModels, :Mode, Mode)
+    setglobal!(ExaModels, :Model, Model)
     return
 end
 
@@ -948,6 +950,421 @@ function MOI.set(::Optimizer, ::MOI.NLPBlock, ::MOI.NLPBlockData)
         Please use the new MOI-based interface.
         """,
     )
+end
+
+###
+### ExaModels as an MOI.Nonlinear automatic-differentiation backend
+###
+### This is the reverse role of `ExaModels.Optimizer` above: instead of
+### ExaModels pretending to be a solver, any MOI solver that supports
+### `MOI.AutomaticDifferentiationBackend` can evaluate its nonlinear model
+### through ExaModels by setting the backend to `ExaModels.Mode()`.
+
+"""
+    ExaModels.Mode(; device = nothing)
+
+An automatic-differentiation backend for `MOI.Nonlinear` that evaluates the
+model with ExaModels' SIMD abstraction instead of
+`MOI.Nonlinear.SparseReverseMode`.
+
+`device` is the `KernelAbstractions` device to evaluate on (`nothing` means
+the CPU).
+
+Pass it to solvers via `MOI.AutomaticDifferentiationBackend()`.
+
+The variables of the model must be `MOI.VariableIndex.(1:n)`: the constraints
+are translated to SIMD-grouped bins as they are added, referencing the
+variables by their raw index, so `MOI.initialize` errors if the
+`ordered_variables` of the evaluator are not the identity.
+"""
+struct Mode{B} <: MOI.Nonlinear.AbstractAutomaticDifferentiation
+    device::B
+end
+
+Mode(; device = nothing) = Mode(device)
+
+"""
+    ExaModels.Model
+
+The nonlinear model built by `MOI.Nonlinear.model(::ExaModels.Mode)`.
+
+The objective and the constraints are translated to SIMD-grouped bins as they
+are added, with the same machinery as `ExaModels.Optimizer`; the `ExaCore` is
+assembled during `MOI.initialize` of the evaluator, once the number of
+variables is known.
+
+Unlike `MOI.Nonlinear.Model`, this model consumes `MOI.ScalarAffineFunction`
+and `MOI.ScalarQuadraticFunction` objectives and constraints natively (their
+terms are grouped into SIMD kernels), so it must not be wrapped in
+`MOI.Nonlinear.ModelWithQuad`.
+"""
+mutable struct Model <: MOI.ModelLike
+    variables::MOI.Utilities.VariablesContainer{Float64}
+    objs::Vector{Bin}
+    cons::Vector{Bin}
+    dual_start::Vector{Union{Nothing,Float64}}
+    lcon::Vector{Float64}
+    ucon::Vector{Float64}
+    sense::MOI.OptimizationSense
+
+    function Model()
+        return new(
+            MOI.Utilities.VariablesContainer{Float64}(),
+            Bin[],
+            Bin[],
+            Union{Nothing,Float64}[],
+            Float64[],
+            Float64[],
+            MOI.FEASIBILITY_SENSE,
+        )
+    end
+end
+
+# ExaModels handles affine, quadratic, and scalar nonlinear functions in one
+# representation. In particular, do not stack ModelWithQuad or
+# ModelWithOracles around it: that would change the evaluator row ordering.
+MOI.Nonlinear.model(::Mode) = Model()
+
+function MOI.Nonlinear.set_objective(model::Model, obj)
+    empty!(model.objs)
+    if obj !== nothing
+        update_bin!(model.objs, ObjectiveBin(), obj)
+        if model.sense == MOI.FEASIBILITY_SENSE
+            model.sense = MOI.MIN_SENSE
+        end
+    end
+    return
+end
+
+const _SIMDFunction = Union{
+    MOI.ScalarAffineFunction{Float64},
+    MOI.ScalarQuadraticFunction{Float64},
+    MOI.ScalarNonlinearFunction,
+}
+const _SIMDObjectiveFunction = Union{MOI.VariableIndex,_SIMDFunction}
+const _SIMDSet = Union{
+    MOI.GreaterThan{Float64},
+    MOI.LessThan{Float64},
+    MOI.EqualTo{Float64},
+    MOI.Interval{Float64},
+}
+
+MOI.supports_incremental_interface(::Model) = true
+
+function MOI.copy_to(dest::Model, src::MOI.ModelLike)
+    return MOI.Utilities.default_copy_to(dest, src)
+end
+
+MOI.add_variable(model::Model) = MOI.add_variable(model.variables)
+MOI.is_valid(model::Model, x::MOI.VariableIndex) =
+    MOI.is_valid(model.variables, x)
+MOI.get(model::Model, attr::MOI.NumberOfVariables) =
+    MOI.get(model.variables, attr)
+MOI.get(model::Model, attr::MOI.ListOfVariableIndices) =
+    MOI.get(model.variables, attr)
+
+function MOI.empty!(model::Model)
+    MOI.empty!(model.variables)
+    empty!(model.objs)
+    empty!(model.cons)
+    empty!(model.dual_start)
+    empty!(model.lcon)
+    empty!(model.ucon)
+    model.sense = MOI.FEASIBILITY_SENSE
+    return
+end
+MOI.is_empty(model::Model) =
+    MOI.is_empty(model.variables) && isempty(model.cons) &&
+    isempty(model.objs) && model.sense == MOI.FEASIBILITY_SENSE
+
+MOI.supports_constraint(
+    ::Model,
+    ::Type{MOI.VariableIndex},
+    ::Type{<:_SIMDSet},
+) = true
+MOI.supports_constraint(
+    ::Model,
+    ::Type{<:_SIMDFunction},
+    ::Type{<:_SIMDSet},
+) = true
+MOI.supports_constraint(
+    ::Model,
+    ::Type{MOI.VectorOfVariables},
+    ::Type{<:MOI.VectorNonlinearOracle},
+) = false
+
+function MOI.add_constraint(
+    model::Model,
+    x::MOI.VariableIndex,
+    set::_SIMDSet,
+)
+    return MOI.add_constraint(model.variables, x, set)
+end
+
+MOI.is_valid(
+    model::Model,
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,<:_SIMDSet},
+) = MOI.is_valid(model.variables, ci)
+function MOI.get(
+    model::Model,
+    attr::Union{
+        MOI.NumberOfConstraints{MOI.VariableIndex,<:_SIMDSet},
+        MOI.ListOfConstraintIndices{MOI.VariableIndex,<:_SIMDSet},
+    },
+)
+    return MOI.get(model.variables, attr)
+end
+function MOI.get(
+    model::Model,
+    attr::Union{MOI.ConstraintFunction,MOI.ConstraintSet},
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,<:_SIMDSet},
+)
+    return MOI.get(model.variables, attr, ci)
+end
+function MOI.set(
+    model::Model,
+    attr::MOI.ConstraintSet,
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,S},
+    set::S,
+) where {S<:_SIMDSet}
+    return MOI.set(model.variables, attr, ci, set)
+end
+
+function MOI.is_valid(
+    model::Model,
+    ci::MOI.ConstraintIndex{F,S},
+) where {F<:_SIMDFunction,S<:_SIMDSet}
+    return 1 <= ci.value <= length(model.lcon)
+end
+
+MOI.supports(::Model, ::MOI.ObjectiveSense) = true
+MOI.get(model::Model, ::MOI.ObjectiveSense) = model.sense
+function MOI.set(model::Model, ::MOI.ObjectiveSense, sense)
+    model.sense = sense
+    return
+end
+MOI.supports(::Model, ::MOI.ObjectiveFunction{<:_SIMDObjectiveFunction}) = true
+function MOI.set(
+    model::Model,
+    ::MOI.ObjectiveFunction{F},
+    f::F,
+) where {F<:_SIMDObjectiveFunction}
+    return MOI.Nonlinear.set_objective(model, f)
+end
+
+MOI.Utilities.variable_bounds(model::Model) =
+    MOI.Utilities.Hyperrectangle(model.variables.lower, model.variables.upper)
+MOI.Utilities.rows(::Model, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}) = ci.value
+MOI.Utilities.constraint_bounds(model::Model) =
+    MOI.Utilities.Hyperrectangle(model.lcon, model.ucon)
+MOI.Nonlinear.constraint_dual_starts(model::Model) = model.dual_start
+
+function MOI.supports(
+    ::Model,
+    ::MOI.ConstraintDualStart,
+    ::Type{<:MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}},
+)
+    return true
+end
+MOI.get(model::Model, ::MOI.ConstraintDualStart, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}) = model.dual_start[ci.value]
+function MOI.set(model::Model, ::MOI.ConstraintDualStart, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}, value)
+    model.dual_start[ci.value] = value
+    return
+end
+
+function MOI.Nonlinear.add_constraint(
+    model::Model,
+    f::Union{
+        MOI.ScalarAffineFunction{Float64},
+        MOI.ScalarQuadraticFunction{Float64},
+        MOI.ScalarNonlinearFunction,
+    },
+    s::Union{
+        MOI.GreaterThan{Float64},
+        MOI.LessThan{Float64},
+        MOI.EqualTo{Float64},
+        MOI.Interval{Float64},
+    },
+)
+    row = length(model.lcon) + 1
+    update_bin!(model.cons, ConstraintBin(row), f)
+    l, u = _bounds(s)
+    push!(model.lcon, l)
+    push!(model.ucon, u)
+    push!(model.dual_start, nothing)
+    return MOI.Nonlinear.ConstraintIndex(row)
+end
+
+function MOI.add_constraint(model::Model, f::_SIMDFunction, s::_SIMDSet)
+    MOI.Nonlinear.add_constraint(model, f, s)
+    return MOI.ConstraintIndex{typeof(f),typeof(s)}(length(model.lcon))
+end
+
+function MOI.Nonlinear.register_operator(
+    ::Model,
+    op::Symbol,
+    ::Int,
+    ::Function...,
+)
+    return error(
+        "The operator `$op` cannot be registered: ExaModels does not " *
+        "support user-defined operators through `ExaModels.Mode`.",
+    )
+end
+
+function MOI.Nonlinear.add_parameter(::Model, ::Real)
+    return error(
+        "`MOI.Nonlinear` parameters are not supported by " *
+        "`ExaModels.Mode`.",
+    )
+end
+
+function MOI.Nonlinear.add_expression(::Model, expr)
+    return error(
+        "`MOI.Nonlinear` expressions are not supported by " *
+        "`ExaModels.Mode`.",
+    )
+end
+
+mutable struct Evaluator{B} <: MOI.AbstractNLPEvaluator
+    model::Model
+    mode::Mode{B}
+    ordered_variables::Vector{MOI.VariableIndex}
+    # The `ExaModels.ExaModel`, built during `MOI.initialize`.
+    exa::Any
+end
+
+function MOI.Nonlinear.Evaluator(
+    model::Model,
+    mode::Mode,
+    ordered_variables::Vector{MOI.VariableIndex},
+)
+    return Evaluator(model, mode, ordered_variables, nothing)
+end
+
+function MOI.features_available(::Evaluator)
+    return [:Grad, :Jac, :JacVec, :Hess, :HessVec]
+end
+
+_objective_sign(sense::MOI.OptimizationSense) =
+    sense == MOI.MAX_SENSE ? -1.0 : sense == MOI.MIN_SENSE ? 1.0 : 0.0
+
+function MOI.initialize(d::Evaluator, features::Vector{Symbol})
+    T = Float64
+    n = length(d.ordered_variables)
+    # The bins reference the variables by their raw index, so the columns of
+    # the evaluator must coincide with the variable indices.
+    if d.ordered_variables != MOI.VariableIndex.(1:n)
+        error(
+            "`ExaModels.Mode` requires the variables of the model " *
+            "to be `MOI.VariableIndex.(1:n)`, in order.",
+        )
+    end
+    c = ExaModels.ExaCore(
+        T;
+        backend = d.mode.device,
+        minimize = true,
+        concrete = Val(true),
+    )
+    c, _ = ExaModels.add_var(
+        c,
+        n;
+        start = zeros(T, n),
+        lvar = fill(typemin(T), n),
+        uvar = fill(typemax(T), n),
+    )
+    m = d.model
+    if !isempty(m.cons)
+        c, cons =
+            ExaModels.add_con(c, length(m.lcon); lcon = m.lcon, ucon = m.ucon)
+        for bin in m.cons
+            c, _ = ExaModels.add_con!(c, cons, (bin.head for _ in bin.data))
+        end
+    end
+    for bin in m.objs
+        c, _ = ExaModels.add_obj(c, bin.head, bin.data)
+    end
+    prod = :JacVec in features || :HessVec in features
+    d.exa = ExaModels.ExaModel(c; prod = prod)
+    return
+end
+
+function _exa(d::Evaluator)
+    if d.exa === nothing
+        error("You must call `MOI.initialize` before evaluating.")
+    end
+    return d.exa
+end
+
+function MOI.eval_objective(d::Evaluator, x)
+    return _objective_sign(d.model.sense) *
+           ExaModels.NLPModels.obj(_exa(d), x)
+end
+
+function MOI.eval_objective_gradient(d::Evaluator, grad, x)
+    ExaModels.NLPModels.grad!(_exa(d), x, grad)
+    grad .*= _objective_sign(d.model.sense)
+    return
+end
+
+function MOI.eval_constraint(d::Evaluator, g, x)
+    ExaModels.NLPModels.cons!(_exa(d), x, g)
+    return
+end
+
+function MOI.jacobian_structure(d::Evaluator)
+    exa = _exa(d)
+    nnzj = exa.meta.nnzj
+    rows, cols = Vector{Int}(undef, nnzj), Vector{Int}(undef, nnzj)
+    ExaModels.NLPModels.jac_structure!(exa, rows, cols)
+    return collect(zip(rows, cols))
+end
+
+function MOI.eval_constraint_jacobian(d::Evaluator, J, x)
+    ExaModels.NLPModels.jac_coord!(_exa(d), x, J)
+    return
+end
+
+function MOI.hessian_lagrangian_structure(d::Evaluator)
+    exa = _exa(d)
+    nnzh = exa.meta.nnzh
+    rows, cols = Vector{Int}(undef, nnzh), Vector{Int}(undef, nnzh)
+    ExaModels.NLPModels.hess_structure!(exa, rows, cols)
+    return collect(zip(rows, cols))
+end
+
+function MOI.eval_hessian_lagrangian(d::Evaluator, H, x, σ, μ)
+    sign = _objective_sign(d.model.sense)
+    ExaModels.NLPModels.hess_coord!(_exa(d), x, μ, H; obj_weight = sign * σ)
+    return
+end
+
+function MOI.eval_constraint_jacobian_product(d::Evaluator, y, x, w)
+    ExaModels.NLPModels.jprod!(_exa(d), x, w, y)
+    return
+end
+
+function MOI.eval_constraint_jacobian_transpose_product(
+    d::Evaluator,
+    y,
+    x,
+    w,
+)
+    ExaModels.NLPModels.jtprod!(_exa(d), x, w, y)
+    return
+end
+
+function MOI.eval_hessian_lagrangian_product(d::Evaluator, h, x, v, σ, μ)
+    sign = _objective_sign(d.model.sense)
+    ExaModels.NLPModels.hprod!(
+        _exa(d),
+        x,
+        μ,
+        v,
+        h;
+        obj_weight = sign * σ,
+    )
+    return
 end
 
 end # module
