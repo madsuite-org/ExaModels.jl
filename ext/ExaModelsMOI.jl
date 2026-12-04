@@ -5,7 +5,8 @@ import MathOptInterface as MOI
 
 function __init__()
     setglobal!(ExaModels, :Optimizer, Optimizer)
-    setglobal!(ExaModels, :SIMDMode, SIMDMode)
+    setglobal!(ExaModels, :Mode, Mode)
+    setglobal!(ExaModels, :Model, Model)
     return
 end
 
@@ -957,10 +958,10 @@ end
 ### This is the reverse role of `ExaModels.Optimizer` above: instead of
 ### ExaModels pretending to be a solver, any MOI solver that supports
 ### `MOI.AutomaticDifferentiationBackend` can evaluate its nonlinear model
-### through ExaModels by setting the backend to `ExaModels.SIMDMode()`.
+### through ExaModels by setting the backend to `ExaModels.Mode()`.
 
 """
-    SIMDMode(; device = nothing)
+    ExaModels.Mode(; device = nothing)
 
 An automatic-differentiation backend for `MOI.Nonlinear` that evaluates the
 model with ExaModels' SIMD abstraction instead of
@@ -976,16 +977,16 @@ are translated to SIMD-grouped bins as they are added, referencing the
 variables by their raw index, so `MOI.initialize` errors if the
 `ordered_variables` of the evaluator are not the identity.
 """
-struct SIMDMode{B} <: MOI.Nonlinear.AbstractAutomaticDifferentiation
+struct Mode{B} <: MOI.Nonlinear.AbstractAutomaticDifferentiation
     device::B
 end
 
-SIMDMode(; device = nothing) = SIMDMode(device)
+Mode(; device = nothing) = Mode(device)
 
 """
-    SIMDNonlinearModel
+    ExaModels.Model
 
-The nonlinear model built by `MOI.Nonlinear.model(::ExaModels.SIMDMode)`.
+The nonlinear model built by `MOI.Nonlinear.model(::ExaModels.Mode)`.
 
 The objective and the constraints are translated to SIMD-grouped bins as they
 are added, with the same machinery as `ExaModels.Optimizer`; the `ExaCore` is
@@ -997,7 +998,7 @@ and `MOI.ScalarQuadraticFunction` objectives and constraints natively (their
 terms are grouped into SIMD kernels), so it must not be wrapped in
 `MOI.Nonlinear.ModelWithQuad`.
 """
-mutable struct SIMDNonlinearModel <: MOI.ModelLike
+mutable struct Model <: MOI.ModelLike
     variables::MOI.Utilities.VariablesContainer{Float64}
     objs::Vector{Bin}
     cons::Vector{Bin}
@@ -1006,7 +1007,7 @@ mutable struct SIMDNonlinearModel <: MOI.ModelLike
     ucon::Vector{Float64}
     sense::MOI.OptimizationSense
 
-    function SIMDNonlinearModel()
+    function Model()
         return new(
             MOI.Utilities.VariablesContainer{Float64}(),
             Bin[],
@@ -1022,9 +1023,9 @@ end
 # ExaModels handles affine, quadratic, and scalar nonlinear functions in one
 # representation. In particular, do not stack ModelWithQuad or
 # ModelWithOracles around it: that would change the evaluator row ordering.
-MOI.Nonlinear.model(::SIMDMode) = SIMDNonlinearModel()
+MOI.Nonlinear.model(::Mode) = Model()
 
-function MOI.Nonlinear.set_objective(model::SIMDNonlinearModel, obj)
+function MOI.Nonlinear.set_objective(model::Model, obj)
     empty!(model.objs)
     if obj !== nothing
         update_bin!(model.objs, ObjectiveBin(), obj)
@@ -1048,21 +1049,21 @@ const _SIMDSet = Union{
     MOI.Interval{Float64},
 }
 
-MOI.supports_incremental_interface(::SIMDNonlinearModel) = true
+MOI.supports_incremental_interface(::Model) = true
 
-function MOI.copy_to(dest::SIMDNonlinearModel, src::MOI.ModelLike)
+function MOI.copy_to(dest::Model, src::MOI.ModelLike)
     return MOI.Utilities.default_copy_to(dest, src)
 end
 
-MOI.add_variable(model::SIMDNonlinearModel) = MOI.add_variable(model.variables)
-MOI.is_valid(model::SIMDNonlinearModel, x::MOI.VariableIndex) =
+MOI.add_variable(model::Model) = MOI.add_variable(model.variables)
+MOI.is_valid(model::Model, x::MOI.VariableIndex) =
     MOI.is_valid(model.variables, x)
-MOI.get(model::SIMDNonlinearModel, attr::MOI.NumberOfVariables) =
+MOI.get(model::Model, attr::MOI.NumberOfVariables) =
     MOI.get(model.variables, attr)
-MOI.get(model::SIMDNonlinearModel, attr::MOI.ListOfVariableIndices) =
+MOI.get(model::Model, attr::MOI.ListOfVariableIndices) =
     MOI.get(model.variables, attr)
 
-function MOI.empty!(model::SIMDNonlinearModel)
+function MOI.empty!(model::Model)
     MOI.empty!(model.variables)
     empty!(model.objs)
     empty!(model.cons)
@@ -1072,28 +1073,28 @@ function MOI.empty!(model::SIMDNonlinearModel)
     model.sense = MOI.FEASIBILITY_SENSE
     return
 end
-MOI.is_empty(model::SIMDNonlinearModel) =
+MOI.is_empty(model::Model) =
     MOI.is_empty(model.variables) && isempty(model.cons) &&
     isempty(model.objs) && model.sense == MOI.FEASIBILITY_SENSE
 
 MOI.supports_constraint(
-    ::SIMDNonlinearModel,
+    ::Model,
     ::Type{MOI.VariableIndex},
     ::Type{<:_SIMDSet},
 ) = true
 MOI.supports_constraint(
-    ::SIMDNonlinearModel,
+    ::Model,
     ::Type{<:_SIMDFunction},
     ::Type{<:_SIMDSet},
 ) = true
 MOI.supports_constraint(
-    ::SIMDNonlinearModel,
+    ::Model,
     ::Type{MOI.VectorOfVariables},
     ::Type{<:MOI.VectorNonlinearOracle},
 ) = false
 
 function MOI.add_constraint(
-    model::SIMDNonlinearModel,
+    model::Model,
     x::MOI.VariableIndex,
     set::_SIMDSet,
 )
@@ -1101,11 +1102,11 @@ function MOI.add_constraint(
 end
 
 MOI.is_valid(
-    model::SIMDNonlinearModel,
+    model::Model,
     ci::MOI.ConstraintIndex{MOI.VariableIndex,<:_SIMDSet},
 ) = MOI.is_valid(model.variables, ci)
 function MOI.get(
-    model::SIMDNonlinearModel,
+    model::Model,
     attr::Union{
         MOI.NumberOfConstraints{MOI.VariableIndex,<:_SIMDSet},
         MOI.ListOfConstraintIndices{MOI.VariableIndex,<:_SIMDSet},
@@ -1114,14 +1115,14 @@ function MOI.get(
     return MOI.get(model.variables, attr)
 end
 function MOI.get(
-    model::SIMDNonlinearModel,
+    model::Model,
     attr::Union{MOI.ConstraintFunction,MOI.ConstraintSet},
     ci::MOI.ConstraintIndex{MOI.VariableIndex,<:_SIMDSet},
 )
     return MOI.get(model.variables, attr, ci)
 end
 function MOI.set(
-    model::SIMDNonlinearModel,
+    model::Model,
     attr::MOI.ConstraintSet,
     ci::MOI.ConstraintIndex{MOI.VariableIndex,S},
     set::S,
@@ -1130,49 +1131,49 @@ function MOI.set(
 end
 
 function MOI.is_valid(
-    model::SIMDNonlinearModel,
+    model::Model,
     ci::MOI.ConstraintIndex{F,S},
 ) where {F<:_SIMDFunction,S<:_SIMDSet}
     return 1 <= ci.value <= length(model.lcon)
 end
 
-MOI.supports(::SIMDNonlinearModel, ::MOI.ObjectiveSense) = true
-MOI.get(model::SIMDNonlinearModel, ::MOI.ObjectiveSense) = model.sense
-function MOI.set(model::SIMDNonlinearModel, ::MOI.ObjectiveSense, sense)
+MOI.supports(::Model, ::MOI.ObjectiveSense) = true
+MOI.get(model::Model, ::MOI.ObjectiveSense) = model.sense
+function MOI.set(model::Model, ::MOI.ObjectiveSense, sense)
     model.sense = sense
     return
 end
-MOI.supports(::SIMDNonlinearModel, ::MOI.ObjectiveFunction{<:_SIMDObjectiveFunction}) = true
+MOI.supports(::Model, ::MOI.ObjectiveFunction{<:_SIMDObjectiveFunction}) = true
 function MOI.set(
-    model::SIMDNonlinearModel,
+    model::Model,
     ::MOI.ObjectiveFunction{F},
     f::F,
 ) where {F<:_SIMDObjectiveFunction}
     return MOI.Nonlinear.set_objective(model, f)
 end
 
-MOI.Utilities.variable_bounds(model::SIMDNonlinearModel) =
+MOI.Utilities.variable_bounds(model::Model) =
     MOI.Utilities.Hyperrectangle(model.variables.lower, model.variables.upper)
-MOI.Utilities.rows(::SIMDNonlinearModel, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}) = ci.value
-MOI.Utilities.constraint_bounds(model::SIMDNonlinearModel) =
+MOI.Utilities.rows(::Model, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}) = ci.value
+MOI.Utilities.constraint_bounds(model::Model) =
     MOI.Utilities.Hyperrectangle(model.lcon, model.ucon)
-MOI.Nonlinear.constraint_dual_starts(model::SIMDNonlinearModel) = model.dual_start
+MOI.Nonlinear.constraint_dual_starts(model::Model) = model.dual_start
 
 function MOI.supports(
-    ::SIMDNonlinearModel,
+    ::Model,
     ::MOI.ConstraintDualStart,
     ::Type{<:MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}},
 )
     return true
 end
-MOI.get(model::SIMDNonlinearModel, ::MOI.ConstraintDualStart, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}) = model.dual_start[ci.value]
-function MOI.set(model::SIMDNonlinearModel, ::MOI.ConstraintDualStart, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}, value)
+MOI.get(model::Model, ::MOI.ConstraintDualStart, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}) = model.dual_start[ci.value]
+function MOI.set(model::Model, ::MOI.ConstraintDualStart, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}, value)
     model.dual_start[ci.value] = value
     return
 end
 
 function MOI.Nonlinear.add_constraint(
-    model::SIMDNonlinearModel,
+    model::Model,
     f::Union{
         MOI.ScalarAffineFunction{Float64},
         MOI.ScalarQuadraticFunction{Float64},
@@ -1194,48 +1195,48 @@ function MOI.Nonlinear.add_constraint(
     return MOI.Nonlinear.ConstraintIndex(row)
 end
 
-function MOI.add_constraint(model::SIMDNonlinearModel, f::_SIMDFunction, s::_SIMDSet)
+function MOI.add_constraint(model::Model, f::_SIMDFunction, s::_SIMDSet)
     MOI.Nonlinear.add_constraint(model, f, s)
     return MOI.ConstraintIndex{typeof(f),typeof(s)}(length(model.lcon))
 end
 
 function MOI.Nonlinear.register_operator(
-    ::SIMDNonlinearModel,
+    ::Model,
     op::Symbol,
     ::Int,
     ::Function...,
 )
     return error(
         "The operator `$op` cannot be registered: ExaModels does not " *
-        "support user-defined operators through `ExaModels.SIMDMode`.",
+        "support user-defined operators through `ExaModels.Mode`.",
     )
 end
 
-function MOI.Nonlinear.add_parameter(::SIMDNonlinearModel, ::Real)
+function MOI.Nonlinear.add_parameter(::Model, ::Real)
     return error(
         "`MOI.Nonlinear` parameters are not supported by " *
-        "`ExaModels.SIMDMode`.",
+        "`ExaModels.Mode`.",
     )
 end
 
-function MOI.Nonlinear.add_expression(::SIMDNonlinearModel, expr)
+function MOI.Nonlinear.add_expression(::Model, expr)
     return error(
         "`MOI.Nonlinear` expressions are not supported by " *
-        "`ExaModels.SIMDMode`.",
+        "`ExaModels.Mode`.",
     )
 end
 
 mutable struct SIMDEvaluator{B} <: MOI.AbstractNLPEvaluator
-    model::SIMDNonlinearModel
-    mode::SIMDMode{B}
+    model::Model
+    mode::Mode{B}
     ordered_variables::Vector{MOI.VariableIndex}
     # The `ExaModels.ExaModel`, built during `MOI.initialize`.
     exa::Any
 end
 
 function MOI.Nonlinear.Evaluator(
-    model::SIMDNonlinearModel,
-    mode::SIMDMode,
+    model::Model,
+    mode::Mode,
     ordered_variables::Vector{MOI.VariableIndex},
 )
     return SIMDEvaluator(model, mode, ordered_variables, nothing)
@@ -1255,7 +1256,7 @@ function MOI.initialize(d::SIMDEvaluator, features::Vector{Symbol})
     # the evaluator must coincide with the variable indices.
     if d.ordered_variables != MOI.VariableIndex.(1:n)
         error(
-            "`ExaModels.SIMDMode` requires the variables of the model " *
+            "`ExaModels.Mode` requires the variables of the model " *
             "to be `MOI.VariableIndex.(1:n)`, in order.",
         )
     end
