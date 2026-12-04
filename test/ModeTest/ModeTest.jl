@@ -1,4 +1,4 @@
-module SIMDModeTest
+module ModeTest
 
 using Test
 import ExaModels
@@ -9,11 +9,11 @@ import NLPModelsJuMP
 import Percival
 
 function runtests()
-    @testset "SIMDMode adapter" begin
-        mode = ExaModels.SIMDMode()
+    @testset "Mode adapter" begin
+        mode = ExaModels.Mode()
         @test mode isa MOI.Nonlinear.AbstractAutomaticDifferentiation
         model = MOI.Nonlinear.model(mode)
-        @test model isa MOI.ModelLike
+        @test model isa ExaModels.Model
         x, y = MOI.add_variables(model, 2)
         @test !MOI.supports_constraint(
             model,
@@ -94,10 +94,10 @@ function runtests()
         @test H[1, 2] ≈ μ[2]
         @test H[2, 2] ≈ 0.0
     end
-    @testset "Ipopt with SIMDMode" begin
+    @testset "Ipopt with Mode" begin
         model = Ipopt.Optimizer()
         MOI.set(model, MOI.Silent(), true)
-        mode = ExaModels.SIMDMode()
+        mode = ExaModels.Mode()
         MOI.set(model, MOI.AutomaticDifferentiationBackend(), mode)
         @test MOI.get(model, MOI.AutomaticDifferentiationBackend()) === mode
         x, y = MOI.add_variables(model, 2)
@@ -120,25 +120,25 @@ function runtests()
         MOI.add_constraint(model, constraint, MOI.GreaterThan(3.0))
         MOI.optimize!(model)
         @test MOI.get(model, MOI.TerminationStatus()) == MOI.LOCALLY_SOLVED
-        @test MOI.get(model, MOI.VariablePrimal(), x) ≈ 1.0 atol = 1e-4
-        @test MOI.get(model, MOI.VariablePrimal(), y) ≈ 2.0 atol = 1e-4
-        @test MOI.get(model, MOI.ObjectiveValue()) ≈ 0.0 atol = 1e-8
+        @test MOI.get(model, MOI.VariablePrimal(), x) ≈ 1.0 atol = 1.0e-4
+        @test MOI.get(model, MOI.VariablePrimal(), y) ≈ 2.0 atol = 1.0e-4
+        @test MOI.get(model, MOI.ObjectiveValue()) ≈ 0.0 atol = 1.0e-8
     end
-    @testset "NLPModelsJuMP with SIMDMode" begin
+    @testset "NLPModelsJuMP with Mode" begin
         model = JuMP.Model(NLPModelsJuMP.Optimizer)
         JuMP.set_attribute(model, "solver", Percival.PercivalSolver)
-        mode = ExaModels.SIMDMode()
+        mode = ExaModels.Mode()
         JuMP.set_attribute(model, MOI.AutomaticDifferentiationBackend(), mode)
         JuMP.@variable(model, x, start = 0.5)
         JuMP.@objective(model, Min, (sin(x) - sin(1.0))^2)
         JuMP.optimize!(model)
         @test JuMP.termination_status(model) == MOI.LOCALLY_SOLVED
-        @test JuMP.value(x) ≈ 1.0 atol = 1e-4
-        @test JuMP.objective_value(model) ≈ 0.0 atol = 1e-8
+        @test JuMP.value(x) ≈ 1.0 atol = 1.0e-4
+        @test JuMP.objective_value(model) ≈ 0.0 atol = 1.0e-8
     end
-    @testset "SIMDMode requires identity variable order" begin
+    @testset "Mode requires identity variable order" begin
         x, y = MOI.VariableIndex(1), MOI.VariableIndex(2)
-        mode = ExaModels.SIMDMode()
+        mode = ExaModels.Mode()
         model = MOI.Nonlinear.model(mode)
         MOI.Nonlinear.add_constraint(
             model,
@@ -148,8 +148,8 @@ function runtests()
         d = MOI.Nonlinear.Evaluator(model, mode, [y, x])
         @test_throws(
             ErrorException(
-                "`ExaModels.SIMDMode` requires the variables of the model " *
-                "to be `MOI.VariableIndex.(1:n)`, in order.",
+                "`ExaModels.Mode` requires the variables of the model " *
+                    "to be `MOI.VariableIndex.(1:n)`, in order.",
             ),
             MOI.initialize(d, [:Grad, :Jac]),
         )
