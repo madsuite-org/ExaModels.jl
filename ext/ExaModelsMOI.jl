@@ -1036,13 +1036,13 @@ function MOI.Nonlinear.set_objective(model::Model, obj)
     return
 end
 
-const _SIMDFunction = Union{
+const _ConstraintFunction = Union{
     MOI.ScalarAffineFunction{Float64},
     MOI.ScalarQuadraticFunction{Float64},
     MOI.ScalarNonlinearFunction,
 }
-const _SIMDObjectiveFunction = Union{MOI.VariableIndex,_SIMDFunction}
-const _SIMDSet = Union{
+const _ObjectiveFunction = Union{MOI.VariableIndex,_ConstraintFunction}
+const _ConstraintSet = Union{
     MOI.GreaterThan{Float64},
     MOI.LessThan{Float64},
     MOI.EqualTo{Float64},
@@ -1080,12 +1080,12 @@ MOI.is_empty(model::Model) =
 MOI.supports_constraint(
     ::Model,
     ::Type{MOI.VariableIndex},
-    ::Type{<:_SIMDSet},
+    ::Type{<:_ConstraintSet},
 ) = true
 MOI.supports_constraint(
     ::Model,
-    ::Type{<:_SIMDFunction},
-    ::Type{<:_SIMDSet},
+    ::Type{<:_ConstraintFunction},
+    ::Type{<:_ConstraintSet},
 ) = true
 MOI.supports_constraint(
     ::Model,
@@ -1096,20 +1096,20 @@ MOI.supports_constraint(
 function MOI.add_constraint(
     model::Model,
     x::MOI.VariableIndex,
-    set::_SIMDSet,
+    set::_ConstraintSet,
 )
     return MOI.add_constraint(model.variables, x, set)
 end
 
 MOI.is_valid(
     model::Model,
-    ci::MOI.ConstraintIndex{MOI.VariableIndex,<:_SIMDSet},
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,<:_ConstraintSet},
 ) = MOI.is_valid(model.variables, ci)
 function MOI.get(
     model::Model,
     attr::Union{
-        MOI.NumberOfConstraints{MOI.VariableIndex,<:_SIMDSet},
-        MOI.ListOfConstraintIndices{MOI.VariableIndex,<:_SIMDSet},
+        MOI.NumberOfConstraints{MOI.VariableIndex,<:_ConstraintSet},
+        MOI.ListOfConstraintIndices{MOI.VariableIndex,<:_ConstraintSet},
     },
 )
     return MOI.get(model.variables, attr)
@@ -1117,7 +1117,7 @@ end
 function MOI.get(
     model::Model,
     attr::Union{MOI.ConstraintFunction,MOI.ConstraintSet},
-    ci::MOI.ConstraintIndex{MOI.VariableIndex,<:_SIMDSet},
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,<:_ConstraintSet},
 )
     return MOI.get(model.variables, attr, ci)
 end
@@ -1126,14 +1126,14 @@ function MOI.set(
     attr::MOI.ConstraintSet,
     ci::MOI.ConstraintIndex{MOI.VariableIndex,S},
     set::S,
-) where {S<:_SIMDSet}
+) where {S<:_ConstraintSet}
     return MOI.set(model.variables, attr, ci, set)
 end
 
 function MOI.is_valid(
     model::Model,
     ci::MOI.ConstraintIndex{F,S},
-) where {F<:_SIMDFunction,S<:_SIMDSet}
+) where {F<:_ConstraintFunction,S<:_ConstraintSet}
     return 1 <= ci.value <= length(model.lcon)
 end
 
@@ -1143,18 +1143,18 @@ function MOI.set(model::Model, ::MOI.ObjectiveSense, sense)
     model.sense = sense
     return
 end
-MOI.supports(::Model, ::MOI.ObjectiveFunction{<:_SIMDObjectiveFunction}) = true
+MOI.supports(::Model, ::MOI.ObjectiveFunction{<:_ObjectiveFunction}) = true
 function MOI.set(
     model::Model,
     ::MOI.ObjectiveFunction{F},
     f::F,
-) where {F<:_SIMDObjectiveFunction}
+) where {F<:_ObjectiveFunction}
     return MOI.Nonlinear.set_objective(model, f)
 end
 
 MOI.Utilities.variable_bounds(model::Model) =
     MOI.Utilities.Hyperrectangle(model.variables.lower, model.variables.upper)
-MOI.Utilities.rows(::Model, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}) = ci.value
+MOI.Utilities.rows(::Model, ci::MOI.ConstraintIndex{<:_ConstraintFunction,<:_ConstraintSet}) = ci.value
 MOI.Utilities.constraint_bounds(model::Model) =
     MOI.Utilities.Hyperrectangle(model.lcon, model.ucon)
 MOI.Nonlinear.constraint_dual_starts(model::Model) = model.dual_start
@@ -1162,12 +1162,12 @@ MOI.Nonlinear.constraint_dual_starts(model::Model) = model.dual_start
 function MOI.supports(
     ::Model,
     ::MOI.ConstraintDualStart,
-    ::Type{<:MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}},
+    ::Type{<:MOI.ConstraintIndex{<:_ConstraintFunction,<:_ConstraintSet}},
 )
     return true
 end
-MOI.get(model::Model, ::MOI.ConstraintDualStart, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}) = model.dual_start[ci.value]
-function MOI.set(model::Model, ::MOI.ConstraintDualStart, ci::MOI.ConstraintIndex{<:_SIMDFunction,<:_SIMDSet}, value)
+MOI.get(model::Model, ::MOI.ConstraintDualStart, ci::MOI.ConstraintIndex{<:_ConstraintFunction,<:_ConstraintSet}) = model.dual_start[ci.value]
+function MOI.set(model::Model, ::MOI.ConstraintDualStart, ci::MOI.ConstraintIndex{<:_ConstraintFunction,<:_ConstraintSet}, value)
     model.dual_start[ci.value] = value
     return
 end
@@ -1195,7 +1195,7 @@ function MOI.Nonlinear.add_constraint(
     return MOI.Nonlinear.ConstraintIndex(row)
 end
 
-function MOI.add_constraint(model::Model, f::_SIMDFunction, s::_SIMDSet)
+function MOI.add_constraint(model::Model, f::_ConstraintFunction, s::_ConstraintSet)
     MOI.Nonlinear.add_constraint(model, f, s)
     return MOI.ConstraintIndex{typeof(f),typeof(s)}(length(model.lcon))
 end
