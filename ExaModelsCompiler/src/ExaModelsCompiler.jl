@@ -161,13 +161,14 @@ Julia on the consumer's side.
 | Python (`cnlplib`), C | works | works |
 | Julia (`CNLPLib.jl`) | works on Linux; refused elsewhere | works |
 
-!!! warning "Windows"
-    `juliac` implements runtime privatization for Linux and macOS only — on
-    Windows `privatize_libjulia!` warns "not implemented for this OS" and does
-    nothing. A library compiled there therefore keeps the standard `libjulia`
-    soname and **cannot be loaded back into Julia**, whatever `bundle` is set
-    to; it is still usable from Python and C, where the calling thread is
-    genuinely foreign.
+!!! note "Windows"
+    `juliac` implements runtime privatization for Linux and macOS only (on
+    Windows `privatize_libjulia!` warns "not implemented for this OS"). There,
+    `compile_library` privatizes a bundle itself, by renaming its runtime DLLs
+    (`libjulia.dll` to `<salt>julia.dll`, and so on) and every reference to
+    them, so a bundled library loads into Julia as on Linux and macOS. An
+    unbundled library keeps the standard `libjulia.dll` and works from Python
+    and C only.
 
 Privatizing is the part that matters, not bundling.  A
 `juliac` library links `libjulia`; `--trim` reduces the compiled *code*, not the
