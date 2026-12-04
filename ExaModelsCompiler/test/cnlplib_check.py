@@ -8,8 +8,14 @@ JSON — so the test needs nothing beyond numpy.
     python3 cnlplib_check.py <libpath> <prefix> <n> <outfile>
 """
 
+import os
 import sys
 import numpy as np
+
+# Windows: an unbundled library imports the libjulia.dll of the Julia that built it, which
+# Python looks for only in the directories added here (not on PATH)
+if os.name == "nt" and os.environ.get("JULIA_BINDIR"):
+    os.add_dll_directory(os.environ["JULIA_BINDIR"])
 
 try:
     import cnlplib

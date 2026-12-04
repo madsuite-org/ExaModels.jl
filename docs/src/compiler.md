@@ -243,7 +243,8 @@ picks a writer by name.
 
 - On Windows, where `juliac` does not privatize the runtime, `compile_library` renames a
   bundle's runtime DLLs itself; an unbundled library built there works from C and Python
-  only, with Julia's `bin` directory on `PATH`.
+  only, with Julia's `bin` directory on the DLL search path (`os.add_dll_directory` in
+  Python).
 - An unbundled library can be loaded into Julia on Linux only; use `bundle = true`
   elsewhere.
 - Functions that end up in a compiled library (argument functions, writers, readers,
