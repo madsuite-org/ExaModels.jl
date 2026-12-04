@@ -146,9 +146,12 @@ madnlp(m)
 
 Any solver for `AbstractNLPModel{Float64, CuVector{Float64}}` works the same way.
 
-Not supported on the device tier: models with buffered subexpressions
-(`add_expr(...; buffered = Val(true))`) and models with more blocks than fit in a
-tuple. Both are refused when compiling.
+Models with buffered subexpressions (`add_expr(...; buffered = Val(true))`) run on the
+device as they do with ExaModels' own GPU backends: each callback first evaluates the
+subexpressions into their buffer, oldest first, and the derivative callbacks map the
+blocks' extended derivatives onto the model's with index programs built when an instance
+is created. Not supported on the device tier: models with more blocks than fit in a tuple,
+which are refused when compiling.
 
 ## Calling the library from C
 

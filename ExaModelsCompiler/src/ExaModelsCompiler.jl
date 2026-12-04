@@ -331,7 +331,7 @@ compiling.
 device-pointer callbacks `P_obj_d`, `P_grad_d`, `P_cons_d`, `P_jac_d`, `P_hess_d`. The
 kernels are compiled to PTX here and take the problem size as an argument; at run time
 the library needs only the NVIDIA driver. The CPU entry points are unchanged. Models
-with buffered subexpressions are refused.
+with buffered subexpressions are evaluated on the device too.
 
 ## Several models in one library
 
@@ -717,7 +717,7 @@ function _compile(specs::Vector{ModelSpec}, out, libname, trim, bundle, verbose;
         push!(probes, probe)
     end
 
-    appdir = _generate_app(specs, libname; device, probes)
+    appdir = _generate_app(specs, libname; device, probes, bundle)
     verbose &&
         @info "compile_library: generated app" appdir models = [s.prefix for s in specs]
 
@@ -759,8 +759,10 @@ function _probe_reports(s::ModelSpec, probe)
         r === nothing && continue
         out = try
             k == "instance" ? r.fun(s.field.example, probe) :
-                r.fun(s.field.example, probe, copy(probe.meta.x0), zeros(nc), zeros(nv), zeros(nv);
-                      objective = NaN, status = "probe")
+                r.fun(
+                    s.field.example, probe, copy(probe.meta.x0), zeros(nc), zeros(nv), zeros(nv);
+                    objective = NaN, status = "probe"
+                )
         catch err
             throw(ArgumentError("`$(s.prefix)`: the $k report failed on the example instance: " * sprint(showerror, err)))
         end
@@ -1122,7 +1124,7 @@ end
 
 # ── Generating the app package ────────────────────────────────────────────────
 
-function _generate_app(specs::Vector{ModelSpec}, libname::AbstractString; device::Symbol = :cpu, probes = ())
+function _generate_app(specs::Vector{ModelSpec}, libname::AbstractString; device::Symbol = :cpu, probes = (), bundle::Bool = false)
     appdir = mktempdir(; prefix = "examodelscompiler_")
     modname = _modname(libname)
     srcdir = joinpath(appdir, "src")
@@ -1168,7 +1170,15 @@ function _generate_app(specs::Vector{ModelSpec}, libname::AbstractString; device
     # the import. Importing everything a caller happens to be developing
     # would drag unrelated packages into every app's compile.
     dev = [q for q in _developed_packages() if !any(r -> r.uuid == q.uuid, pkgs)]
-    write(joinpath(appdir, "Project.toml"), _project_toml(modname, exadir, pkgs, dev))
+    # A bundle's runtime looks for artifacts in its own depot only (BundleDepot, imported
+    # first); an unbundled library uses the installed Julia's, so it keeps the default.
+    first = _Pkg[]
+    if bundle
+        dir = joinpath(appdir, "BundleDepot")
+        cp(joinpath(@__DIR__, "BundleDepot"), dir)
+        push!(first, _Pkg("BundleDepot", Base.UUID(_BUNDLEDEPOT_UUID), dir))
+    end
+    write(joinpath(appdir, "Project.toml"), _project_toml(modname, exadir, pkgs, vcat(first, dev)))
     device_src = ""
     if device !== :cpu
         # The device tier: the dependency-free runtime travels as a source file, and
@@ -1178,7 +1188,7 @@ function _generate_app(specs::Vector{ModelSpec}, libname::AbstractString; device
         device_src = "    include(\"miniaot.jl\")\n" *
             join((_device_source(Val(device), s.prefix, probe) for (s, probe) in zip(specs, probes)), "\n")
     end
-    write(joinpath(srcdir, modname * ".jl"), _module_source(modname, specs, pkgs, device_src))
+    write(joinpath(srcdir, modname * ".jl"), _module_source(modname, specs, pkgs, device_src; first))
     return appdir
 end
 
@@ -1189,6 +1199,9 @@ _toml_path(dir::AbstractString) = replace(dir, '\\' => '/')
 # quite happily — so the module name is sanitized here rather than the file
 # name being restricted. For a single model this is the prefix, already checked
 # by `_check_prefix`, and the sanitizing is a no-op.
+# BundleDepot (src/BundleDepot), the first package of a bundled library's image
+const _BUNDLEDEPOT_UUID = "9d2f6a4c-7e1b-4c35-8f0a-2b6d5e1c3a97"
+
 _modname(libname::AbstractString) = "ExaLib_" * replace(libname, r"[^A-Za-z0-9_]" => "_")
 
 function _project_toml(
@@ -1210,7 +1223,19 @@ function _project_toml(
     $deps
     [sources]
     ExaModels = {path = "$(_toml_path(exadir))"}
-    $sources"""
+    $sources
+    # Libiconv_jll 1.18.1 and XML2_jll 2.15.5 moved to LazyJLLWrappers, whose lazy
+    # `__init__` juliac --trim cannot compile (unresolved `dlopen(::LazyLibrary)`); they
+    # arrive through Hwloc_jll whenever KernelAbstractions is loaded. Held at their last
+    # JLLWrappers releases, as in ExaModels' own AOT tests.
+    [weakdeps]
+    Libiconv_jll = "94ce4f54-9a6c-5748-9c1c-f9c7231a4531"
+    XML2_jll = "02c8fc9c-b97f-50b9-bbe4-9be30ff0a78a"
+
+    [compat]
+    Libiconv_jll = "=1.18.0"
+    XML2_jll = "=2.15.4"
+    """
 end
 
 # A fixed model: the core carries no placeholders, so `<prefix>_new(n)`
@@ -1502,12 +1527,12 @@ function _instantiation_source(p::AbstractString, bm::BuilderModel)
         (
             "        (" *
                 join(
-                    (
-                        "length(B.$(f.name)_$(c.first)) == length(B.$(f.name)_$(first(f.columns).first))"
+                (
+                    "length(B.$(f.name)_$(c.first)) == length(B.$(f.name)_$(first(f.columns).first))"
                         for c in f.columns[2:end]
-                    ),
-                    " && ",
-                ) *
+                ),
+                " && ",
+            ) *
                 ") || return Int64(0)\n"
                 for f in fields if f.kind == "table" && length(f.columns) > 1
         ),
@@ -1663,7 +1688,7 @@ function _instantiation_source(p::AbstractString, bm::BuilderModel)
     """
 end
 
-function _module_source(modname::AbstractString, specs::Vector{ModelSpec}, pkgs = _Pkg[], device_src = "")
+function _module_source(modname::AbstractString, specs::Vector{ModelSpec}, pkgs = _Pkg[], device_src = ""; first = _Pkg[])
     # Imported for their side effect on `Serialization`: a module has to be
     # loaded before a type it owns can be resolved by `PkgId`, and the
     # deserialize below is what needs them.  A dependency alone is not enough.
@@ -1671,7 +1696,7 @@ function _module_source(modname::AbstractString, specs::Vector{ModelSpec}, pkgs 
     return """
         module $modname
 
-        import ExaModels
+        $(join(("import $(p.name)   # first: its __init__ runs before any other package's\n" for p in first)))import ExaModels
         import Serialization
         $imports
         # Start readers return x0, or (x0, y0, zl, zu); every entry of the
@@ -2115,30 +2140,30 @@ function _reports_source(p::AbstractString, s)
                 return Int64(n)
     """
     inst = s.report_instance === nothing ? "            return Int64(0)\n" : """
-            try
-                txt = $(s.report_instance.call)(ARGIN_$p[Int(id)], MODELS_$p[Int(id)])
-    $copyout        catch
-                return Int64(0)
-            end
-    """
+                try
+                    txt = $(s.report_instance.call)(ARGIN_$p[Int(id)], MODELS_$p[Int(id)])
+        $copyout        catch
+                    return Int64(0)
+                end
+        """
     sol = s.report_solution === nothing ? "            return Int64(0)\n" : """
-            try
-                m = MODELS_$p[Int(id)]
-                nv = Int(m.meta.nvar)
-                nc = Int(m.meta.ncon)
-                st = status == Ptr{Cchar}(0) ? "" : unsafe_string(status)
-                # cnlp multipliers -> NLPModels convention (negated for maximization)
-                sg = m.meta.minimize ? 1.0 : -1.0
-                txt = $(s.report_solution.call)(
-                    ARGIN_$p[Int(id)], m,
-                    copy(unsafe_wrap(Array, x, nv)), sg .* unsafe_wrap(Array, y, nc),
-                    sg .* unsafe_wrap(Array, zl, nv), sg .* unsafe_wrap(Array, zu, nv);
-                    objective = Float64(objective), status = st,
-                )
-    $copyout        catch
-                return Int64(0)
-            end
-    """
+                try
+                    m = MODELS_$p[Int(id)]
+                    nv = Int(m.meta.nvar)
+                    nc = Int(m.meta.ncon)
+                    st = status == Ptr{Cchar}(0) ? "" : unsafe_string(status)
+                    # cnlp multipliers -> NLPModels convention (negated for maximization)
+                    sg = m.meta.minimize ? 1.0 : -1.0
+                    txt = $(s.report_solution.call)(
+                        ARGIN_$p[Int(id)], m,
+                        copy(unsafe_wrap(Array, x, nv)), sg .* unsafe_wrap(Array, y, nc),
+                        sg .* unsafe_wrap(Array, zl, nv), sg .* unsafe_wrap(Array, zu, nv);
+                        objective = Float64(objective), status = st,
+                    )
+        $copyout        catch
+                    return Int64(0)
+                end
+        """
     return """
         # ── reports of `$p` ──────────────────────────────────────────────────────
         Base.@ccallable function $(p)_report_instance(id::Int64, buf::Ptr{UInt8}, cap::Int64)::Int64
