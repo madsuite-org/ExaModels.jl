@@ -2433,6 +2433,43 @@ end
 
 const _DLEXT = Base.BinaryPlatforms.platform_dlext()
 
+# JuliaC privatizes a bundle's runtime on Linux and macOS only. On Windows the bundle keeps
+# libjulia.dll and libjulia-internal.dll under their own names, and the loader, which identifies a
+# module by its file name, binds a bundle loaded into a Julia process to that process's runtime:
+# the bundle's first call then aborts (jl_init_threadtls). Here the runtime is renamed in place:
+# every bundled file whose name starts with "libjulia" gets a 3-letter salt for its "lib" prefix,
+# and every occurrence of "libjulia" in the bundle's binaries (in import tables and as strings, in
+# ASCII and in UTF-16) becomes the salted spelling. The name keeps its length, so no import table
+# or string table has to be rebuilt.
+function _privatize_windows!(outdir::AbstractString)
+    salt = String(rand(Random.RandomDevice(), 'a':'z', 3))
+    old, new = "libjulia", salt * "julia"
+    pairs = (Vector{UInt8}(old) => Vector{UInt8}(new),
+             reinterpret(UInt8, collect(transcode(UInt16, old))) => reinterpret(UInt8, collect(transcode(UInt16, new))))
+    files = String[]
+    for (root, _, fs) in walkdir(outdir), f in fs
+        any(e -> endswith(lowercase(f), e), (".dll", ".exe")) && push!(files, joinpath(root, f))
+    end
+    for f in files
+        b = read(f)
+        changed = false
+        for (o, n) in pairs
+            i = 1
+            while (r = findnext(o, b, i)) !== nothing
+                b[r] .= n
+                changed = true
+                i = last(r) + 1
+            end
+        end
+        changed && write(f, b)
+    end
+    for f in files
+        base = basename(f)
+        startswith(base, old) && mv(f, joinpath(dirname(f), new * base[(length(old) + 1):end]); force = true)
+    end
+    return salt
+end
+
 # ── bundled: carries a privatized runtime; loadable from anything ────────────
 function _link(::Val{true}, img, libname, outdir)
     # The bundle owns its directory: the bundler refuses to overwrite an
@@ -2472,6 +2509,7 @@ function _link(::Val{true}, img, libname, outdir)
         end
     )
 
+    Sys.iswindows() && _privatize_windows!(outdir)
     libroot = Sys.iswindows() ? "bin" : "lib"
     libpath = joinpath(outdir, libroot, "lib" * libname * "." * _DLEXT)
     isfile(libpath) || error("juliac produced no library at $libpath")
