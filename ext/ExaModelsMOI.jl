@@ -1226,7 +1226,7 @@ function MOI.Nonlinear.add_expression(::Model, expr)
     )
 end
 
-mutable struct SIMDEvaluator{B} <: MOI.AbstractNLPEvaluator
+mutable struct Evaluator{B} <: MOI.AbstractNLPEvaluator
     model::Model
     mode::Mode{B}
     ordered_variables::Vector{MOI.VariableIndex}
@@ -1239,17 +1239,17 @@ function MOI.Nonlinear.Evaluator(
     mode::Mode,
     ordered_variables::Vector{MOI.VariableIndex},
 )
-    return SIMDEvaluator(model, mode, ordered_variables, nothing)
+    return Evaluator(model, mode, ordered_variables, nothing)
 end
 
-function MOI.features_available(::SIMDEvaluator)
+function MOI.features_available(::Evaluator)
     return [:Grad, :Jac, :JacVec, :Hess, :HessVec]
 end
 
 _objective_sign(sense::MOI.OptimizationSense) =
     sense == MOI.MAX_SENSE ? -1.0 : sense == MOI.MIN_SENSE ? 1.0 : 0.0
 
-function MOI.initialize(d::SIMDEvaluator, features::Vector{Symbol})
+function MOI.initialize(d::Evaluator, features::Vector{Symbol})
     T = Float64
     n = length(d.ordered_variables)
     # The bins reference the variables by their raw index, so the columns of
@@ -1289,30 +1289,30 @@ function MOI.initialize(d::SIMDEvaluator, features::Vector{Symbol})
     return
 end
 
-function _exa(d::SIMDEvaluator)
+function _exa(d::Evaluator)
     if d.exa === nothing
         error("You must call `MOI.initialize` before evaluating.")
     end
     return d.exa
 end
 
-function MOI.eval_objective(d::SIMDEvaluator, x)
+function MOI.eval_objective(d::Evaluator, x)
     return _objective_sign(d.model.sense) *
            ExaModels.NLPModels.obj(_exa(d), x)
 end
 
-function MOI.eval_objective_gradient(d::SIMDEvaluator, grad, x)
+function MOI.eval_objective_gradient(d::Evaluator, grad, x)
     ExaModels.NLPModels.grad!(_exa(d), x, grad)
     grad .*= _objective_sign(d.model.sense)
     return
 end
 
-function MOI.eval_constraint(d::SIMDEvaluator, g, x)
+function MOI.eval_constraint(d::Evaluator, g, x)
     ExaModels.NLPModels.cons!(_exa(d), x, g)
     return
 end
 
-function MOI.jacobian_structure(d::SIMDEvaluator)
+function MOI.jacobian_structure(d::Evaluator)
     exa = _exa(d)
     nnzj = exa.meta.nnzj
     rows, cols = Vector{Int}(undef, nnzj), Vector{Int}(undef, nnzj)
@@ -1320,12 +1320,12 @@ function MOI.jacobian_structure(d::SIMDEvaluator)
     return collect(zip(rows, cols))
 end
 
-function MOI.eval_constraint_jacobian(d::SIMDEvaluator, J, x)
+function MOI.eval_constraint_jacobian(d::Evaluator, J, x)
     ExaModels.NLPModels.jac_coord!(_exa(d), x, J)
     return
 end
 
-function MOI.hessian_lagrangian_structure(d::SIMDEvaluator)
+function MOI.hessian_lagrangian_structure(d::Evaluator)
     exa = _exa(d)
     nnzh = exa.meta.nnzh
     rows, cols = Vector{Int}(undef, nnzh), Vector{Int}(undef, nnzh)
@@ -1333,19 +1333,19 @@ function MOI.hessian_lagrangian_structure(d::SIMDEvaluator)
     return collect(zip(rows, cols))
 end
 
-function MOI.eval_hessian_lagrangian(d::SIMDEvaluator, H, x, σ, μ)
+function MOI.eval_hessian_lagrangian(d::Evaluator, H, x, σ, μ)
     sign = _objective_sign(d.model.sense)
     ExaModels.NLPModels.hess_coord!(_exa(d), x, μ, H; obj_weight = sign * σ)
     return
 end
 
-function MOI.eval_constraint_jacobian_product(d::SIMDEvaluator, y, x, w)
+function MOI.eval_constraint_jacobian_product(d::Evaluator, y, x, w)
     ExaModels.NLPModels.jprod!(_exa(d), x, w, y)
     return
 end
 
 function MOI.eval_constraint_jacobian_transpose_product(
-    d::SIMDEvaluator,
+    d::Evaluator,
     y,
     x,
     w,
@@ -1354,7 +1354,7 @@ function MOI.eval_constraint_jacobian_transpose_product(
     return
 end
 
-function MOI.eval_hessian_lagrangian_product(d::SIMDEvaluator, h, x, v, σ, μ)
+function MOI.eval_hessian_lagrangian_product(d::Evaluator, h, x, v, σ, μ)
     sign = _objective_sign(d.model.sense)
     ExaModels.NLPModels.hprod!(
         _exa(d),
