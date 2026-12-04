@@ -1,6 +1,6 @@
 """Evaluate a compiled ExaModelsCompiler library through the Python consumer.
 
-Loads the shared library with `cnlplib` (https://github.com/madsuite-org/cnlplib-py)
+Loads the shared library with `cnlplib` (https://github.com/madsuite-org/cnlplib/tree/main/interfaces/cnlplib-py)
 and writes its readings to a text file for the Julia side to compare against
 `ExaModels` directly. Kept deliberately dependency-light — plain text out, no
 JSON — so the test needs nothing beyond numpy.

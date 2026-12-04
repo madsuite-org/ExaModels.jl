@@ -984,13 +984,13 @@ module ExaModelsCompilerTest
             end
 
             @testset "the Python consumer reads the same model" begin
-                # cnlplib (Python) is an unrelated package (https://github.com/madsuite-org/cnlplib-py),
+                # cnlplib (Python) is an unrelated package (https://github.com/madsuite-org/cnlplib/tree/main/interfaces/cnlplib-py),
                 # so this leg is skipped rather than failed when it is not present.
                 # It is pure Python over ctypes+numpy, hence usable straight from a
                 # source checkout — point CNLPLIB_PY at one.
                 pysrc = get(
                     ENV, "CNLPLIB_PY",
-                    get(ENV, "CNLPMODELS_PY", joinpath(homedir(), "git", "pkg", "cnlplib-py", "src")),
+                    get(ENV, "CNLPMODELS_PY", joinpath(homedir(), "git", "pkg", "cnlplib", "interfaces", "cnlplib-py", "src")),
                 )
                 script = joinpath(@__DIR__, "cnlplib_check.py")
                 # `python3` on unix, `python` on Windows — probe for one that both
@@ -1069,7 +1069,7 @@ module ExaModelsCompilerTest
                 # library the builder testset compiled.
                 pysrc = get(
                     ENV, "CNLPLIB_PY",
-                    get(ENV, "CNLPMODELS_PY", joinpath(homedir(), "git", "pkg", "cnlplib-py", "src")),
+                    get(ENV, "CNLPMODELS_PY", joinpath(homedir(), "git", "pkg", "cnlplib", "interfaces", "cnlplib-py", "src")),
                 )
                 py = nothing
                 for cand in ("python3", "python")

@@ -392,9 +392,9 @@ jobs:
       # the test finds it through CNLPLIB_PY and skips the leg if absent.
       - uses: actions/checkout@v4
         with:
-          repository: madsuite-org/cnlplib-py
-          ref: master
-          path: cnlplib-py
+          repository: madsuite-org/cnlplib
+          ref: main
+          path: cnlplib
       - uses: julia-actions/setup-julia@v3
         with:
           version: '1'
@@ -414,7 +414,7 @@ jobs:
         run: python -m pip install numpy
       - name: Run ExaModelsCompiler tests
         env:
-          CNLPLIB_PY: ${{ github.workspace }}/cnlplib-py/src
+          CNLPLIB_PY: ${{ github.workspace }}/cnlplib/interfaces/cnlplib-py/src
         # The linux leg is instrumented so ExaModelsCompiler/src reaches the coverage
         # report; the mac leg runs the same tests uninstrumented.
         run: |

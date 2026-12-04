@@ -5,7 +5,7 @@ Compile an [`ExaModels.ExaCore`](@ref) into a shared library implementing
 **cnlp ABI 0.2** — the plain C interface specified by
 [`cnlp.h` in madsuite-org/cnlplib](https://github.com/madsuite-org/cnlplib/blob/main/cnlp.h)
 and consumed by
-[CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl) (and its Python
+[CNLPLib.jl](https://github.com/madsuite-org/cnlplib/tree/main/interfaces/CNLPLib.jl) (and its Python
 twin `cnlplib`).
 
 The core is the compile-time artifact.  It is built once against
@@ -32,10 +32,10 @@ statically, so the example fixes what `N` *is* (an `Int`) while leaving what it
 The C interface is the one implemented by two companion packages, neither of
 which is part of ExaModels:
 
-  - [CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl) — loads the library
+  - [CNLPLib.jl](https://github.com/madsuite-org/cnlplib/tree/main/interfaces/CNLPLib.jl) — loads the library
     as an `NLPModels.AbstractNLPModel`, so any JuliaSmoothOptimizers-compatible
     solver can solve it.
-  - [cnlplib](https://github.com/madsuite-org/cnlplib-py) — the same consumer
+  - [cnlplib](https://github.com/madsuite-org/cnlplib/tree/main/interfaces/cnlplib-py) — the same consumer
     for Python, over ctypes and numpy, needing no Julia runtime on the caller's
     side.
 

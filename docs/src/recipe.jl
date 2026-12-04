@@ -39,7 +39,7 @@
 #    library, with the data left open;
 # 2. a plain C interface on that library, so the caller needs no Julia;
 # 3. consumption through
-#    [CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl) or
+#    [CNLPLib.jl](https://github.com/madsuite-org/cnlplib/tree/main/interfaces/CNLPLib.jl) or
 #    [cnlpmodels](https://github.com/MadNLP/cnlpmodels-py), which present it as
 #    an ordinary NLP to solvers on either side.
 
@@ -173,7 +173,7 @@ m = ExaModel(chain, 6, chain_pairs(6), 1 / 7)
 # The C interface is the one used by two companion packages, neither of which
 # is part of ExaModels:
 
-# * [CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl) — loads the
+# * [CNLPLib.jl](https://github.com/madsuite-org/cnlplib/tree/main/interfaces/CNLPLib.jl) — loads the
 #   library as an `NLPModels.AbstractNLPModel`, so any
 #   JuliaSmoothOptimizers-compatible solver can solve it.
 # * [cnlpmodels](https://github.com/MadNLP/cnlpmodels-py) — the same consumer
