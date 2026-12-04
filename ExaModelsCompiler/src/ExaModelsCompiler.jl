@@ -2437,15 +2437,18 @@ const _DLEXT = Base.BinaryPlatforms.platform_dlext()
 # libjulia.dll and libjulia-internal.dll under their own names, and the loader, which identifies a
 # module by its file name, binds a bundle loaded into a Julia process to that process's runtime:
 # the bundle's first call then aborts (jl_init_threadtls). Here the runtime is renamed in place:
-# every bundled file whose name starts with "libjulia" gets a 3-letter salt for its "lib" prefix,
-# and every occurrence of "libjulia" in the bundle's binaries (in import tables and as strings, in
-# ASCII and in UTF-16) becomes the salted spelling. The name keeps its length, so no import table
-# or string table has to be rebuilt.
+# each runtime DLL (libjulia.dll, libjulia-internal.dll, libjulia-codegen.dll) gets a 3-letter salt
+# for its "lib" prefix, and every occurrence of those file names in the bundle's binaries (in
+# import tables and as strings, in ASCII and in UTF-16) becomes the salted spelling. Only whole
+# file names are rewritten: "libjulia" alone is also part of exported symbols
+# (ijl_get_libjulia_internal_path). The name keeps its length, so no import table or string
+# table has to be rebuilt.
 function _privatize_windows!(outdir::AbstractString)
     salt = String(rand(Random.RandomDevice(), 'a':'z', 3))
     old, new = "libjulia", salt * "julia"
-    pairs = (Vector{UInt8}(old) => Vector{UInt8}(new),
-             reinterpret(UInt8, collect(transcode(UInt16, old))) => reinterpret(UInt8, collect(transcode(UInt16, new))))
+    names = [old * s * ".dll" for s in ("", "-internal", "-codegen")]
+    utf16(x) = reinterpret(UInt8, collect(transcode(UInt16, x)))
+    pairs = [enc(n) => enc(new * n[(length(old) + 1):end]) for n in names, enc in (Vector{UInt8}, utf16)]
     files = String[]
     for (root, _, fs) in walkdir(outdir), f in fs
         any(e -> endswith(lowercase(f), e), (".dll", ".exe")) && push!(files, joinpath(root, f))
@@ -2465,7 +2468,7 @@ function _privatize_windows!(outdir::AbstractString)
     end
     for f in files
         base = basename(f)
-        startswith(base, old) && mv(f, joinpath(dirname(f), new * base[(length(old) + 1):end]); force = true)
+        lowercase(base) in names && mv(f, joinpath(dirname(f), new * base[(length(old) + 1):end]); force = true)
     end
     return salt
 end
