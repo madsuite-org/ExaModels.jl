@@ -70,6 +70,19 @@ single small library that links the Julia installation it was built with; the
 consumer's machine needs the same Julia version. Use `bundle = true` for anything you
 distribute, and for Julia consumers on macOS.
 
+On Linux with Julia 1.14 or later, a bundle leaves out the bundled libraries the
+library never loads (OpenBLAS and SuiteSparse, for example). With Julia 1.14.0-beta2 this
+took the Rosenbrock bundle above from 91 to 40 MiB and a case14 ACOPF bundle from 94 to
+51 MiB. `prune = false` keeps them. See `compile_library` for how they are found.
+
+### CPU targets
+
+By default the library carries code for several x86-64 CPUs and picks one when it loads.
+`cpu_target = "native"` compiles for the build machine only, which is faster. With Julia
+1.13.4 it shortened the image compile from 10.6 to 7.4 s for the Rosenbrock model above and
+from 23.8 to 14.2 s for a case14 ACOPF. Use it for libraries that run where they are built,
+or `"x86-64-v3"` for any CPU with AVX2.
+
 ## Instantiation
 
 What a model is instantiated from decides the entry points the library exports:

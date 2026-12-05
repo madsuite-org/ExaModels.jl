@@ -432,6 +432,56 @@ module ExaModelsCompilerTest
                 end
             end
 
+            @testset "a bundle keeps only the libraries it loads" begin
+                EMC = ExaModelsCompiler
+                # How the check instantiates each kind of model, and when it declines.
+                fc = ExaCore()
+                @add_var(fc, fx, 3; start = 1.0)
+                @add_obj(fc, (fx[i] - 2.0)^2 for i in 1:3)
+                fixed = EMC._model_spec("fx", fc, ())
+                sized = EMC._model_spec("sz", build(), (4,))
+                @test EMC._probe_args(fixed) == ("n", "0")
+                @test EMC._probe_args(sized) == ("n", "4")
+                bc, _ = ExaCore(nargs = Val(1))
+                built = EMC._model_spec("bd", bc, (4, [1.0]))
+                @test built.field isa EMC.BuilderModel
+                @test EMC._probe_args(built) === nothing
+                if Sys.islinux() && isdefined(Base, :Linking) && isdefined(Base.Linking, :runtime_libraries)
+                    @test EMC._prune_skip_reason([sized]) === nothing
+                    @test occursin("builder", EMC._prune_skip_reason([sized, built]))
+                else
+                    @test EMC._prune_skip_reason([sized]) isa String
+                end
+
+                if EMC._prune_skip_reason([sized]) === nothing
+                    p = compile_library(joinpath(OUT, "pruned"), build(), 4; bundle = true)
+                    k = compile_library(joinpath(OUT, "kept"), build(), 4; bundle = true, prune = false)
+                    blas(d) = any(f -> occursin("openblas", f), readdir(joinpath(d, "lib", "julia")))
+                    # Nothing in the callbacks calls BLAS, so OpenBLAS is bundled but never loaded.
+                    @test !blas(p.outdir)
+                    @test blas(k.outdir)
+                    pm = CNLPLib.CNLPModel(p.outdir, 9)
+                    ref = ExaModel(build(), 9)
+                    x = collect(range(0.5, 3.0; length = 9))
+                    @test NLPModels.obj(pm, x) ≈ NLPModels.obj(ref, x)
+                    @test NLPModels.grad(pm, x) ≈ NLPModels.grad(ref, x)
+                    @test NLPModels.cons(pm, x) ≈ NLPModels.cons(ref, x)
+                else
+                    @info "bundle pruning needs Linux and Julia 1.14; end-to-end check skipped"
+                end
+            end
+
+            @testset "cpu_target reaches juliac" begin
+                if Sys.islinux() && Sys.ARCH === :x86_64
+                    v3 = compile_library(joinpath(OUT, "v3"), build(), 4; cpu_target = "x86-64-v3")
+                    @test isfile(v3.libpath)
+                    if occursin("avx2", lowercase(read("/proc/cpuinfo", String)))
+                        m = CNLPLib.CNLPModel(CNLPLib.load(v3.libpath), 6; prefix = v3.prefix)
+                        @test NLPModels.obj(m, fill(1.0, 6)) ≈ NLPModels.obj(ExaModel(build(), 6), fill(1.0, 6))
+                    end
+                end
+            end
+
             @testset "several models in one library" begin
                 # One library carrying three models: the same recipe under two
                 # names — so the two are known to be genuinely separate, not one

@@ -142,7 +142,7 @@ ModelSpec(prefix, core, arg, field, writers, dw) = ModelSpec(prefix, core, arg, 
 
 """
     compile_library(out, core, args...; prefix = basename(out), trim = "safe",
-                    bundle = false, verbose = false)
+                    bundle = false, cpu_target = nothing, prune = true, verbose = false)
         -> (; libpath, outdir, prefix)
 
 Compile `core` into a shared library under `out`, and return the path to it.
@@ -191,6 +191,28 @@ thread is genuinely foreign and the library's own runtime initializes on the
 first call.  On macOS the load-time half is not implemented, so
 `CNLPLib.jl` needs the bundle there; it refuses the unbundled form with an
 explanation rather than aborting.
+
+## `cpu_target`
+
+The CPUs the library's code is generated for, in the syntax of `JULIA_CPU_TARGET`.
+`nothing` (the default) uses Julia's own system-image target, on x86-64
+`generic;sandybridge,-xsaveopt,clone_all;haswell,-rdrnd,base(1);x86-64-v4,-rdrnd,base(1)`:
+code is generated for each of these CPUs and the best match is chosen when the library
+loads, so it runs on any x86-64 machine. A single target compiles faster and gives a
+smaller library: `"native"` builds for the machine compiling it only, and `"x86-64-v3"`
+for any CPU with AVX2. A library built for a CPU the consumer's lacks fails to load.
+If `JULIA_CPU_TARGET` is set, it replaces the default.
+
+## `prune`
+
+With `bundle = true` and `prune = true` (the default), bundled libraries the library
+never loads are removed. JuliaC bundles the libraries of every standard library in the
+manifest, such as OpenBLAS and SuiteSparse, which a model's callbacks do not call. The
+unused ones are found by loading the library in a new process, instantiating every model
+from its example and calling every callback once; the libraries that process did not
+load are removed. Pruning needs Linux and Julia 1.14 or later (earlier versions load these
+libraries when the runtime starts), and is skipped for models instantiated through the
+builder or carrying writers, readers or reports, whose code the check does not call.
 
 ## Where it goes
 
@@ -352,16 +374,19 @@ function compile_library(
         readers = (),
         reports = (),
         device::Symbol = :cpu,
+        cpu_target::Union{Nothing, AbstractString} = nothing,
+        prune::Bool = true,
     )
     spec = _with_reports(_with_readers(_with_writers(_model_spec(prefix, core, argfun, args), writers), readers), reports)
-    r = _compile([spec], out, prefix, trim, bundle, verbose; device)
+    r = _compile([spec], out, prefix, trim, bundle, verbose; device, cpu_target, prune)
     # One model keeps the singular field it has always returned.
     return (; libpath = r.libpath, outdir = r.outdir, prefix = spec.prefix)
 end
 
 """
     compile_library(out, :name1 => (core1, args1...), :name2 => core2, ...;
-                    trim = "safe", bundle = true, verbose = false)
+                    trim = "safe", bundle = true, cpu_target = nothing, prune = true,
+                    verbose = false)
         -> (; libpath, outdir, prefixes)
 
 Compile **several models into one shared library**, each under its own symbol
@@ -409,6 +434,8 @@ function compile_library(
         readers = (),
         reports = (),
         device::Symbol = :cpu,
+        cpu_target::Union{Nothing, AbstractString} = nothing,
+        prune::Bool = true,
     )
     isempty(models) && throw(ArgumentError("give at least one `:name => core` model"))
     specs = ModelSpec[
@@ -451,7 +478,7 @@ function compile_library(
             for s in specs
     ]
     # The FILE is named after `out`; the models are named by their symbols.
-    r = _compile(specs, out, _default_out_prefix(out), trim, bundle, verbose; device)
+    r = _compile(specs, out, _default_out_prefix(out), trim, bundle, verbose; device, cpu_target, prune)
     return (; libpath = r.libpath, outdir = r.outdir, prefixes = [s.prefix for s in specs])
 end
 
@@ -683,7 +710,10 @@ end
 # the library's identity to a consumer resolving an `@name` or a bundle
 # directory, and distinct from the models' prefixes as soon as there is more
 # than one model.
-function _compile(specs::Vector{ModelSpec}, out, libname, trim, bundle, verbose; device::Symbol = :cpu)
+function _compile(
+        specs::Vector{ModelSpec}, out, libname, trim, bundle, verbose;
+        device::Symbol = :cpu, cpu_target = nothing, prune::Bool = true,
+    )
     outdir = _resolve_out(out, bundle)
     _check_device(device)
     probes = Any[]
@@ -722,7 +752,9 @@ function _compile(specs::Vector{ModelSpec}, out, libname, trim, bundle, verbose;
     verbose &&
         @info "compile_library: generated app" appdir models = [s.prefix for s in specs]
 
-    return _drive_juliac(appdir, libname, outdir, trim, bundle, verbose)
+    r = _drive_juliac(appdir, libname, outdir, trim, bundle, verbose; cpu_target)
+    bundle && prune && _prune_bundle(r, specs, verbose)
+    return r
 end
 
 
@@ -2416,7 +2448,7 @@ end
 
 # ── Driving juliac ────────────────────────────────────────────────────────────
 
-function _drive_juliac(appdir, libname, out, trim, bundle, verbose)
+function _drive_juliac(appdir, libname, out, trim, bundle, verbose; cpu_target = nothing)
     outdir = abspath(out)
     mkpath(outdir)
 
@@ -2427,6 +2459,7 @@ function _drive_juliac(appdir, libname, out, trim, bundle, verbose)
         trim_mode = trim,
         julia_args = ["--experimental"],
         verbose = verbose,
+        cpu_target = cpu_target === nothing ? nothing : String(cpu_target),
     )
     JuliaC.compile_products(img)
     return _link(Val(bundle), img, libname, outdir)
@@ -2534,6 +2567,10 @@ function _link(::Val{false}, img, libname, outdir)
     isfile(libpath) || error("juliac produced no library at $libpath")
     return (; libpath, outdir, libname)
 end
+
+# ── Pruning a bundle ─────────────────────────────────────────────────────────
+
+include("prune.jl")
 
 # ── Compiling everything a package provides ──────────────────────────────────
 
