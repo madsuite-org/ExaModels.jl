@@ -334,6 +334,12 @@ kernels are compiled to PTX here and take the problem size as an argument; at ru
 the library needs only the NVIDIA driver. The CPU entry points are unchanged. Models
 with buffered subexpressions are evaluated on the device too.
 
+`device = :amdgpu` (with AMDGPU and GPUCompiler loaded) adds the same callbacks for AMD
+GPUs, with `P_device` returning 2. The kernels are shipped as LLVM bitcode, as PTX is for NVIDIA, so one library runs
+on any AMD GPU: on first use the library compiles them for the GPU it finds, through
+ROCm's code-object manager (comgr), and caches the result on disk (see `MiniAOT` in
+`src/miniaot_amdgpu.jl`). At run time the library needs only ROCm.
+
 ## Several models in one library
 
 Give `:name => core` pairs instead of a single core to put more than one model
@@ -1186,6 +1192,7 @@ function _generate_app(specs::Vector{ModelSpec}, libname::AbstractString; device
         # the extension that owns the target generates each model's kernels and
         # callbacks from its probe instance.
         cp(joinpath(@__DIR__, "miniaot.jl"), joinpath(srcdir, "miniaot.jl"))
+        cp(joinpath(@__DIR__, "miniaot_$device.jl"), joinpath(srcdir, "miniaot_driver.jl"))
         device_src = "    include(\"miniaot.jl\")\n" *
             join((_device_source(Val(device), s.prefix, probe) for (s, probe) in zip(specs, probes)), "\n")
     end
@@ -1528,12 +1535,12 @@ function _instantiation_source(p::AbstractString, bm::BuilderModel)
         (
             "        (" *
                 join(
-                (
-                    "length(B.$(f.name)_$(c.first)) == length(B.$(f.name)_$(first(f.columns).first))"
+                    (
+                        "length(B.$(f.name)_$(c.first)) == length(B.$(f.name)_$(first(f.columns).first))"
                         for c in f.columns[2:end]
-                ),
-                " && ",
-            ) *
+                    ),
+                    " && ",
+                ) *
                 ") || return Int64(0)\n"
                 for f in fields if f.kind == "table" && length(f.columns) > 1
         ),
@@ -2402,12 +2409,20 @@ Library source for one model's device tier. Methods live in package extensions.
 """
 function _device_source end
 
+# each device: the extension's trigger packages, as the error message names them
+const _DEVICES = (
+    cuda = "`using CUDACore, GPUCompiler` (or `using CUDA`)",
+    amdgpu = "`using AMDGPU, GPUCompiler`",
+)
+
 function _check_device(device::Symbol)
     device === :cpu && return
-    device === :cuda || throw(ArgumentError("`device` must be :cpu or :cuda, got :$device"))
-    hasmethod(_device_source, Tuple{Val{:cuda}, AbstractString, Any}) || throw(
+    haskey(_DEVICES, device) || throw(
+        ArgumentError("`device` must be :cpu, $(join((":$d" for d in keys(_DEVICES)), ", ", " or ")), got :$device")
+    )
+    hasmethod(_device_source, Tuple{Val{device}, AbstractString, Any}) || throw(
         ArgumentError(
-            "`device = :cuda` needs the CUDA extension: `using CUDACore, GPUCompiler` (or `using CUDA`) " *
+            "`device = :$device` needs its extension: $(_DEVICES[device]) " *
                 "before calling `compile_library`."
         )
     )
