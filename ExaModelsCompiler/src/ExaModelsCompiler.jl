@@ -35,7 +35,7 @@ which is part of ExaModels:
   - [CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl) — loads the library
     as an `NLPModels.AbstractNLPModel`, so any JuliaSmoothOptimizers-compatible
     solver can solve it.
-  - [cnlplib](https://github.com/madsuite-org/cnlplib-py) — the same consumer
+  - [cnlplib](https://github.com/madsuite-org/cnlplib) — the same consumer
     for Python, over ctypes and numpy, needing no Julia runtime on the caller's
     side.
 
