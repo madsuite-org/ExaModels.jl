@@ -1535,12 +1535,12 @@ function _instantiation_source(p::AbstractString, bm::BuilderModel)
         (
             "        (" *
                 join(
-                (
-                    "length(B.$(f.name)_$(c.first)) == length(B.$(f.name)_$(first(f.columns).first))"
+                    (
+                        "length(B.$(f.name)_$(c.first)) == length(B.$(f.name)_$(first(f.columns).first))"
                         for c in f.columns[2:end]
-                ),
-                " && ",
-            ) *
+                    ),
+                    " && ",
+                ) *
                 ") || return Int64(0)\n"
                 for f in fields if f.kind == "table" && length(f.columns) > 1
         ),

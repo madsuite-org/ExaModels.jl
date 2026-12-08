@@ -187,12 +187,12 @@ end
 # in the user's first run.  (It checks against the build machine's ROCm; an older ROCm at
 # run time reads less, which is what `_downgrade!` is for.)
 module BuildRT
-struct DriverError <: Exception
-    call::Symbol
-    code::Cint
-end
-check(r::Cint, call::Symbol) = (r == 0 || throw(DriverError(call, r)); nothing)
-include(joinpath(@__DIR__, "..", "src", "miniaot_amdgpu.jl"))
+    struct DriverError <: Exception
+        call::Symbol
+        code::Cint
+    end
+    check(r::Cint, call::Symbol) = (r == 0 || throw(DriverError(call, r)); nothing)
+    include(joinpath(@__DIR__, "..", "src", "miniaot_amdgpu.jl"))
 end
 
 const _COMGR_OK = Ref{Union{Nothing, Bool}}(nothing)

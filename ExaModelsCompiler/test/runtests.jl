@@ -670,8 +670,11 @@ module ExaModelsCompilerTest
                 src = ExaModelsCompiler._model_source(s)
                 @test occursin("function m_report_instance(", src) && occursin("function m_report_solution(", src)
                 @test occursin("RecipeKernels.instance_report(", src)
-                @test !occursin("report_instance", ExaModelsCompiler._model_source(
-                    ExaModelsCompiler._model_spec("m", c, RecipeKernels.parsed_args, ("4",))))
+                @test !occursin(
+                    "report_instance", ExaModelsCompiler._model_source(
+                        ExaModelsCompiler._model_spec("m", c, RecipeKernels.parsed_args, ("4",))
+                    )
+                )
             end
 
             @testset "sense, writers and start readers in the cnlp sign convention" begin
@@ -690,8 +693,10 @@ module ExaModelsCompilerTest
                         :mx => (sbuild(false), RecipeKernels.parsed_args, "4"),
                         :mn => (sbuild(true), RecipeKernels.parsed_args, "4");
                         writers = (:mx => w, :mn => w), readers = (:mx => rd, :mn => rd), bundle = true,
-                        reports = (:mx => (instance = RecipeKernels.instance_report, solution = RecipeKernels.solution_report),
-                                   :mn => (instance = RecipeKernels.instance_report,)),
+                        reports = (
+                            :mx => (instance = RecipeKernels.instance_report, solution = RecipeKernels.solution_report),
+                            :mn => (instance = RecipeKernels.instance_report,),
+                        ),
                     )
                     slib = CNLPLib.load(sr.libpath)
                     dl(s) = CNLPLib.Libdl.dlsym(slib.handle, s)

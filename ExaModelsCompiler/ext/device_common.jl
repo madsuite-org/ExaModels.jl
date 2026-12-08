@@ -671,9 +671,9 @@ function _device_source_common(p::AbstractString, probe)
     stageh = join(
         [
             (
-                stages[k] isa EM.SubexprSumStage ? "" :
+                    stages[k] isa EM.SubexprSumStage ? "" :
                     "            MiniAOT.launch(KERNELS_$p.stageh_$k, $(stL(k)), $(st(k)).f, $(stitr(k)), $(stL(k)), $(D("bf.hess_ext")), x, n, $(D("g.theta")), MiniAOT.devptr(bf.abuf), MiniAOT.devptr(bf.abuf2), bf.nθ, bf.θoff[$k], bf.o2base[$k])\n"
-            ) *
+                ) *
                 "            _seg_$p($(D("bf.abuf2")), bf.mu_stage[$k], $(D("bf.hess_ext")), $(D("bf.hess_ext")), 0)\n" *
                 "            _seg_$p($(D("bf.abuf")), bf.lam_chain[$k], $(D("bf.abuf")), $(D("bf.stage_ext")), 1)\n" *
                 "            _seg_$p($(D("bf.C")), bf.ccopy[$k], $(D("bf.hess_ext")), $(D("bf.hess_ext")), 0)\n" *

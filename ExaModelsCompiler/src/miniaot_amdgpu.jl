@@ -115,11 +115,11 @@ end
 
 # ── comgr: bitcode to a code object ─────────────────────────────────────────────
 
-const AMD_COMGR_DATA_KIND_LOG = Cint(0x5)
-const AMD_COMGR_DATA_KIND_BC = Cint(0x6)
-const AMD_COMGR_DATA_KIND_EXECUTABLE = Cint(0x8)
-const AMD_COMGR_ACTION_CODEGEN_BC_TO_RELOCATABLE = Cint(0x6)
-const AMD_COMGR_ACTION_LINK_RELOCATABLE_TO_EXECUTABLE = Cint(0x9)
+const AMD_COMGR_DATA_KIND_LOG = Cint(0x05)
+const AMD_COMGR_DATA_KIND_BC = Cint(0x06)
+const AMD_COMGR_DATA_KIND_EXECUTABLE = Cint(0x08)
+const AMD_COMGR_ACTION_CODEGEN_BC_TO_RELOCATABLE = Cint(0x06)
+const AMD_COMGR_ACTION_LINK_RELOCATABLE_TO_EXECUTABLE = Cint(0x09)
 
 ccheck(r::Cint, call::Symbol) = (r == 0 || error("MiniAOT: comgr $call failed with status $r"); nothing)
 
