@@ -55,7 +55,7 @@ function _function(image::Vector{UInt8}, entry::String)
     return fn[]
 end
 
-_launch(f::Ptr{Cvoid}, blocks::Int, threads::Int, params::Vector{Ptr{Cvoid}}) = check(
+_launch(f::Ptr{Cvoid}, blocks::Int, threads::Int, params::Vector{Ptr{Cvoid}}, ::Vector{Csize_t}) = check(
     ccall(
         (:cuLaunchKernel, libcuda), Cint,
         (

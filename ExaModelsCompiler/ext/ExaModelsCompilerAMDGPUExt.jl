@@ -46,6 +46,7 @@ include("device_common.jl")
 # ── bitcode emission ────────────────────────────────────────────────────────────
 
 const API = LLVM.API
+include("llvm_common.jl")
 
 # Bitcode is read forward-compatibly only: the comgr of ROCm 6.x is LLVM 17/18 based and
 # refuses records later versions introduced ("Invalid record").  Each of these is an
@@ -169,18 +170,6 @@ _wave_ops(mod::LLVM.Module) = [
     LLVM.name(f) for f in LLVM.functions(mod)
         if any(op -> startswith(LLVM.name(f), op), _WAVE_OPS) && !isempty(LLVM.uses(f))
 ]
-
-# The kernel-argument size of each parameter of `f`: a `byref` parameter's pointee, else
-# the parameter's own type, as the data layout lays them out.
-function _param_sizes(mod::LLVM.Module, f::LLVM.Function)
-    dl = API.LLVMGetModuleDataLayout(mod)
-    byref = API.LLVMGetEnumAttributeKindForName("byref", 5)
-    return map(enumerate(LLVM.parameters(f))) do (i, p)
-        a = API.LLVMGetEnumAttributeAtIndex(f, UInt32(i), byref)
-        T = a == C_NULL ? Base.unsafe_convert(API.LLVMTypeRef, LLVM.value_type(p)) : API.LLVMGetTypeAttributeValue(a)
-        Int(API.LLVMABISizeOfType(dl, T))
-    end
-end
 
 # MiniAOT's comgr path, for compiling every kernel once at build time: a bitcode comgr
 # cannot read, or a symbol it cannot resolve, is then a build error rather than a failure

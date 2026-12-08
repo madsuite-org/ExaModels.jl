@@ -76,7 +76,7 @@ _dtod(d::UInt64, s::UInt64, nbytes::Integer) =
 _memset0(p::UInt64, nbytes::Integer) =
     check(ccall(hip(:hipMemsetD8), Cint, (UInt64, UInt8, Csize_t), p, 0x00, nbytes), :hipMemsetD8)
 
-_launch(f::Ptr{Cvoid}, blocks::Int, threads::Int, params::Vector{Ptr{Cvoid}}) = check(
+_launch(f::Ptr{Cvoid}, blocks::Int, threads::Int, params::Vector{Ptr{Cvoid}}, ::Vector{Csize_t}) = check(
     ccall(
         hip(:hipModuleLaunchKernel), Cint,
         (
