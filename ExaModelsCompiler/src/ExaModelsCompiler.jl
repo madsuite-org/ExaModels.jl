@@ -335,7 +335,7 @@ the library needs only the NVIDIA driver. The CPU entry points are unchanged. Mo
 with buffered subexpressions are evaluated on the device too.
 
 `device = :amdgpu` (with AMDGPU and GPUCompiler loaded) adds the same callbacks for AMD
-GPUs. The kernels are shipped as LLVM bitcode, as PTX is for NVIDIA, so one library runs
+GPUs, with `P_device` returning 2. The kernels are shipped as LLVM bitcode, as PTX is for NVIDIA, so one library runs
 on any AMD GPU: on first use the library compiles them for the GPU it finds, through
 ROCm's code-object manager (comgr), and caches the result on disk (see `MiniAOT` in
 `src/miniaot_amdgpu.jl`). At run time the library needs only ROCm.

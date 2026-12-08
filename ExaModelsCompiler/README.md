@@ -2,8 +2,9 @@
 
 Compiles an ExaModels `ExaCore` into a shared library implementing the
 [cnlp ABI](https://cnlplib.madsuite.org) 0.2: the model is evaluated through
-a plain C interface, on the CPU and optionally on an NVIDIA GPU (`device = :cuda`), with
-no Julia installation needed by the consumer and no compilation at run time. Libraries
+a plain C interface, on the CPU and optionally on an NVIDIA GPU (`device = :cuda`) or an
+AMD GPU (`device = :amdgpu`), with no Julia installation needed by the consumer. (AMD
+kernels are compiled for the GPU found on first use, through ROCm, and cached on disk.) Libraries
 are consumed from Julia by [CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl),
 from Python by `cnlplib`, and from C through `cnlp.h`.
 

@@ -1167,6 +1167,51 @@ module ExaModelsCompilerTest
                 @test il(Array, il(NLPModels.hess_coord, d, X, il(CUDA.CuArray, y))) ≈ NLPModels.hess_coord(ref, x, y)
             end
         end
+
+        # The AMD device tier: kernels shipped as bitcode, compiled through comgr on first
+        # use into a fresh cache. Needs an AMD GPU and AMDGPU, GPUCompiler in the environment;
+        # set EXAMODELSCOMPILER_TEST_AMDGPU=1 to run it. CNLPLib has no AMD backend, so the
+        # device callbacks are called directly, on ROCArray pointers.
+        if get(ENV, "EXAMODELSCOMPILER_TEST_AMDGPU", "") == "1"
+            @testset "device = :amdgpu, every device callback against the model" begin
+                @eval Main using AMDGPU, GPUCompiler
+                il = Base.invokelatest
+                AMDGPU = Base.invokelatest(getglobal, Main, :AMDGPU)
+                N = 50
+                r = il(compile_library, joinpath(OUT, "amd"), build(), N; device = :amdgpu, INPROC...)
+                lib = CNLPLib.load(r.libpath)
+                h = CNLPLib.CNLPModel(lib, N; prefix = r.prefix)
+                ref = ExaModel(build(), N)
+                sym(s) = CNLPLib.Libdl.dlsym(lib.handle, Symbol(r.prefix, "_", s))
+                ptr(a) = reinterpret(Ptr{Cdouble}, UInt(il(pointer, a)))
+                n, m = ref.meta.nvar, ref.meta.ncon
+                x = 1.0 .+ 0.1 .* sin.(1:n); y = cos.(1:m)
+                cache = mktempdir()
+                withenv("EXAMODELS_KERNEL_CACHE" => cache) do
+                    @test ccall(sym(:device), Int64, (Int64,), h.id) == 2
+                    X = il(AMDGPU.ROCArray, x); Y = il(AMDGPU.ROCArray, y)
+                    o = Ref(0.0)
+                    @test ccall(sym(:obj_d), Int64, (Int64, Ptr{Cdouble}, Ptr{Cdouble}), h.id, ptr(X), o) == 0
+                    @test o[] ≈ NLPModels.obj(ref, x)
+                    for (cb, len, val) in (
+                            (:grad_d, n, NLPModels.grad(ref, x)), (:cons_d, m, NLPModels.cons(ref, x)),
+                            (:jac_d, ref.meta.nnzj, NLPModels.jac_coord(ref, x)),
+                        )
+                        V = il(AMDGPU.zeros, Float64, len)
+                        @test ccall(sym(cb), Int64, (Int64, Ptr{Cdouble}, Ptr{Cdouble}), h.id, ptr(X), ptr(V)) == 0
+                        @test il(Array, V) ≈ val
+                    end
+                    V = il(AMDGPU.zeros, Float64, ref.meta.nnzh)
+                    @test ccall(
+                        sym(:hess_d), Int64, (Int64, Ptr{Cdouble}, Ptr{Cdouble}, Cdouble, Ptr{Cdouble}),
+                        h.id, ptr(X), ptr(Y), 0.5, ptr(V)
+                    ) == 0
+                    @test il(Array, V) ≈ NLPModels.hess_coord(ref, x, y; obj_weight = 0.5)
+                end
+                # the code objects went into the cache, one per kernel used
+                @test !isempty(readdir(cache))
+            end
+        end
     end
 
 end # module

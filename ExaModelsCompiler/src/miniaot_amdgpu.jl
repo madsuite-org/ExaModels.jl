@@ -2,55 +2,83 @@
 # code-object manager (libamd_comgr) only.  Included into `module MiniAOT` as
 # `miniaot_driver.jl`.
 #
-# A kernel's image is LLVM bitcode with no GPU architecture in it, the role PTX plays
-# for NVIDIA.  On first use it is compiled for the GPU found at run time (comgr codegen,
-# then link to a code object), and the code object is cached on disk, keyed by the
+# A kernel's image is LLVM bitcode with no target CPU in it, the role PTX plays for
+# NVIDIA.  On first use it is compiled for the GPU found at run time (comgr codegen at
+# -O3, then link to a code object), and the code object is cached on disk, keyed by the
 # bitcode, the GPU architecture and the comgr version, so later processes load it
 # directly.  The cache directory is `$EXAMODELS_KERNEL_CACHE`, else
 # `$XDG_CACHE_HOME/examodels/amdgpu`, else `~/.cache/examodels/amdgpu`; set
 # `EXAMODELS_KERNEL_CACHE` to an empty string to compile in every process instead.
 # `EXAMODELS_AMDGPU_ISA` names the architecture to compile for instead of the detected one.
 #
-# ROCm registers its library directory with the dynamic loader, so the unversioned
-# names resolve to the installed ROCm.
+# The libraries are found by their versioned names (ROCm 7, then 6) and the unversioned
+# one, first in `$ROCM_PATH/lib`, then on the loader's path, then in `/opt/rocm/lib`.
 
-const libhip = "libamdhip64.so"
-const libcomgr = "libamd_comgr.so"
+const Libdl = Base.Libc.Libdl
+
+function _rocmlib(names::Vector{String})
+    dirs = String[]
+    r = get(ENV, "ROCM_PATH", "")
+    isempty(r) || push!(dirs, joinpath(r, "lib"))
+    push!(dirs, "")
+    push!(dirs, "/opt/rocm/lib")
+    for d in dirs, n in names
+        h = Libdl.dlopen(isempty(d) ? n : joinpath(d, n), Libdl.RTLD_LAZY | Libdl.RTLD_GLOBAL; throw_error = false)
+        h === nothing || return h
+    end
+    error("MiniAOT: cannot load $(first(names)); is ROCm installed (set ROCM_PATH)?")
+end
+const HIP = Ref{Ptr{Cvoid}}(C_NULL)
+const COMGR = Ref{Ptr{Cvoid}}(C_NULL)
+const SYMS = Dict{Symbol, Ptr{Cvoid}}()
+const SYMLOCK = ReentrantLock()
+# the address of a HIP or comgr entry point, resolved once (callbacks may come in on
+# several threads, hence the lock)
+function _sym(r::Ref{Ptr{Cvoid}}, names::Vector{String}, s::Symbol)
+    return lock(SYMLOCK) do
+        get!(SYMS, s) do
+            r[] == C_NULL && (r[] = _rocmlib(names))
+            Libdl.dlsym(r[], s)
+        end
+    end
+end
+hip(s::Symbol) = _sym(HIP, ["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"], s)
+comgr(s::Symbol) = _sym(COMGR, ["libamd_comgr.so.3", "libamd_comgr.so.2", "libamd_comgr.so"], s)
 
 const READY = Ref(false)
 
-# Device 0, through its primary context: the context AMDGPU.jl and the HIP runtime
-# use, so device pointers from the caller are valid here.  The current device is per
-# thread, so a caller on another thread is pointed at device 0 again.
+# Device 0, through its primary context: the context AMDGPU.jl and the HIP runtime use,
+# so device pointers from the caller are valid here.  A caller whose thread has another
+# device current is refused rather than switched: its pointers belong to that device.
 function init()
     if !READY[]
-        check(ccall((:hipInit, libhip), Cint, (Cuint,), 0), :hipInit)
+        check(ccall(hip(:hipInit), Cint, (Cuint,), 0), :hipInit)
         READY[] = true
     end
     dev = Ref{Cint}(-1)
-    check(ccall((:hipGetDevice, libhip), Cint, (Ptr{Cint},), dev), :hipGetDevice)
-    dev[] == 0 || check(ccall((:hipSetDevice, libhip), Cint, (Cint,), 0), :hipSetDevice)
+    check(ccall(hip(:hipGetDevice), Cint, (Ptr{Cint},), dev), :hipGetDevice)
+    dev[] == 0 || error("MiniAOT: the library evaluates on HIP device 0, but device $(dev[]) is current")
     return nothing
 end
 
 function _alloc(nbytes::Integer)
     p = Ref{UInt64}(0)
-    check(ccall((:hipMalloc, libhip), Cint, (Ptr{UInt64}, Csize_t), p, nbytes), :hipMalloc)
+    check(ccall(hip(:hipMalloc), Cint, (Ptr{UInt64}, Csize_t), p, nbytes), :hipMalloc)
     return p[]
 end
-_free(p::UInt64) = (ccall((:hipFree, libhip), Cint, (UInt64,), p); nothing)
+_free(p::UInt64) = (ccall(hip(:hipFree), Cint, (UInt64,), p); nothing)
 _htod(d::UInt64, s::Ptr, nbytes::Integer) =
-    check(ccall((:hipMemcpyHtoD, libhip), Cint, (UInt64, Ptr{Cvoid}, Csize_t), d, s, nbytes), :hipMemcpyHtoD)
+    check(ccall(hip(:hipMemcpyHtoD), Cint, (UInt64, Ptr{Cvoid}, Csize_t), d, s, nbytes), :hipMemcpyHtoD)
 _dtoh(d::Ptr, s::UInt64, nbytes::Integer) =
-    check(ccall((:hipMemcpyDtoH, libhip), Cint, (Ptr{Cvoid}, UInt64, Csize_t), d, s, nbytes), :hipMemcpyDtoH)
+    check(ccall(hip(:hipMemcpyDtoH), Cint, (Ptr{Cvoid}, UInt64, Csize_t), d, s, nbytes), :hipMemcpyDtoH)
 _dtod(d::UInt64, s::UInt64, nbytes::Integer) =
-    check(ccall((:hipMemcpyDtoD, libhip), Cint, (UInt64, UInt64, Csize_t), d, s, nbytes), :hipMemcpyDtoD)
+    check(ccall(hip(:hipMemcpyDtoD), Cint, (UInt64, UInt64, Csize_t), d, s, nbytes), :hipMemcpyDtoD)
 _memset0(p::UInt64, nbytes::Integer) =
-    check(ccall((:hipMemsetD8, libhip), Cint, (UInt64, UInt8, Csize_t), p, 0x00, nbytes), :hipMemsetD8)
+    check(ccall(hip(:hipMemsetD8), Cint, (UInt64, UInt8, Csize_t), p, 0x00, nbytes), :hipMemsetD8)
 
 _launch(f::Ptr{Cvoid}, blocks::Int, threads::Int, params::Vector{Ptr{Cvoid}}) = check(
     ccall(
-        (:hipModuleLaunchKernel, libhip), Cint,
+        hip(:hipModuleLaunchKernel), Cint,
         (
             Ptr{Cvoid}, Cuint, Cuint, Cuint, Cuint, Cuint, Cuint, Cuint, Ptr{Cvoid},
             Ptr{Ptr{Cvoid}}, Ptr{Ptr{Cvoid}},
@@ -59,7 +87,7 @@ _launch(f::Ptr{Cvoid}, blocks::Int, threads::Int, params::Vector{Ptr{Cvoid}}) = 
     ), :hipModuleLaunchKernel
 )
 
-synchronize() = (init(); check(ccall((:hipDeviceSynchronize, libhip), Cint, ()), :hipDeviceSynchronize))
+synchronize() = (init(); check(ccall(hip(:hipDeviceSynchronize), Cint, ()), :hipDeviceSynchronize))
 
 # ── the GPU's architecture ──────────────────────────────────────────────────────
 
@@ -75,7 +103,7 @@ function arch()
     init()
     buf = zeros(UInt8, 4096)
     check(
-        ccall((:hipGetDevicePropertiesR0600, libhip), Cint, (Ptr{UInt8}, Cint), buf, 0),
+        ccall(hip(:hipGetDevicePropertiesR0600), Cint, (Ptr{UInt8}, Cint), buf, 0),
         :hipGetDevicePropertiesR0600
     )
     n = findfirst(iszero, view(buf, 1161:1416))
@@ -97,25 +125,25 @@ ccheck(r::Cint, call::Symbol) = (r == 0 || error("MiniAOT: comgr $call failed wi
 
 function comgr_version()
     major, minor = Ref{Csize_t}(0), Ref{Csize_t}(0)
-    ccall((:amd_comgr_get_version, libcomgr), Cvoid, (Ptr{Csize_t}, Ptr{Csize_t}), major, minor)
+    ccall(comgr(:amd_comgr_get_version), Cvoid, (Ptr{Csize_t}, Ptr{Csize_t}), major, minor)
     return "$(major[]).$(minor[])"
 end
 
 # the first data object of `kind` in a data set, as bytes (empty when there is none)
 function _comgr_bytes(set::UInt64, kind::Cint)
     n = Ref{Csize_t}(0)
-    ccall((:amd_comgr_action_data_count, libcomgr), Cint, (UInt64, Cint, Ptr{Csize_t}), set, kind, n)
+    ccall(comgr(:amd_comgr_action_data_count), Cint, (UInt64, Cint, Ptr{Csize_t}), set, kind, n)
     n[] == 0 && return UInt8[]
     d = Ref{UInt64}(0)
     ccheck(
-        ccall((:amd_comgr_action_data_get_data, libcomgr), Cint, (UInt64, Cint, Csize_t, Ptr{UInt64}), set, kind, 0, d),
+        ccall(comgr(:amd_comgr_action_data_get_data), Cint, (UInt64, Cint, Csize_t, Ptr{UInt64}), set, kind, 0, d),
         :action_data_get_data
     )
     sz = Ref{Csize_t}(0)
-    ccheck(ccall((:amd_comgr_get_data, libcomgr), Cint, (UInt64, Ptr{Csize_t}, Ptr{UInt8}), d[], sz, C_NULL), :get_data)
+    ccheck(ccall(comgr(:amd_comgr_get_data), Cint, (UInt64, Ptr{Csize_t}, Ptr{UInt8}), d[], sz, C_NULL), :get_data)
     b = zeros(UInt8, sz[])
-    ccheck(ccall((:amd_comgr_get_data, libcomgr), Cint, (UInt64, Ptr{Csize_t}, Ptr{UInt8}), d[], sz, b), :get_data)
-    ccall((:amd_comgr_release_data, libcomgr), Cint, (UInt64,), d[])
+    ccheck(ccall(comgr(:amd_comgr_get_data), Cint, (UInt64, Ptr{Csize_t}, Ptr{UInt8}), d[], sz, b), :get_data)
+    ccall(comgr(:amd_comgr_release_data), Cint, (UInt64,), d[])
     return b
 end
 
@@ -129,28 +157,38 @@ function compile(bc::Vector{UInt8}, isa::String)
     data = Ref{UInt64}(0)
     sets = [Ref{UInt64}(0) for _ in 1:3]
     info = Ref{UInt64}(0)
-    ccheck(ccall((:amd_comgr_create_data, libcomgr), Cint, (Cint, Ptr{UInt64}), AMD_COMGR_DATA_KIND_BC, data), :create_data)
+    ccheck(ccall(comgr(:amd_comgr_create_data), Cint, (Cint, Ptr{UInt64}), AMD_COMGR_DATA_KIND_BC, data), :create_data)
     try
         GC.@preserve bc ccheck(
-            ccall((:amd_comgr_set_data, libcomgr), Cint, (UInt64, Csize_t, Ptr{UInt8}), data[], length(bc), bc),
+            ccall(comgr(:amd_comgr_set_data), Cint, (UInt64, Csize_t, Ptr{UInt8}), data[], length(bc), bc),
             :set_data
         )
-        ccheck(ccall((:amd_comgr_set_data_name, libcomgr), Cint, (UInt64, Cstring), data[], "kernel.bc"), :set_data_name)
+        ccheck(ccall(comgr(:amd_comgr_set_data_name), Cint, (UInt64, Cstring), data[], "kernel.bc"), :set_data_name)
         for s in sets
-            ccheck(ccall((:amd_comgr_create_data_set, libcomgr), Cint, (Ptr{UInt64},), s), :create_data_set)
+            ccheck(ccall(comgr(:amd_comgr_create_data_set), Cint, (Ptr{UInt64},), s), :create_data_set)
         end
-        ccheck(ccall((:amd_comgr_data_set_add, libcomgr), Cint, (UInt64, UInt64), sets[1][], data[]), :data_set_add)
-        ccheck(ccall((:amd_comgr_create_action_info, libcomgr), Cint, (Ptr{UInt64},), info), :create_action_info)
+        ccheck(ccall(comgr(:amd_comgr_data_set_add), Cint, (UInt64, UInt64), sets[1][], data[]), :data_set_add)
+        ccheck(ccall(comgr(:amd_comgr_create_action_info), Cint, (Ptr{UInt64},), info), :create_action_info)
         ccheck(
-            ccall((:amd_comgr_action_info_set_isa_name, libcomgr), Cint, (UInt64, Cstring), info[], "amdgcn-amd-amdhsa--" * isa),
+            ccall(comgr(:amd_comgr_action_info_set_isa_name), Cint, (UInt64, Cstring), info[], "amdgcn-amd-amdhsa--" * isa),
             :action_info_set_isa_name
         )
-        ccheck(ccall((:amd_comgr_action_info_set_logging, libcomgr), Cint, (UInt64, Bool), info[], true), :set_logging)
+        ccheck(ccall(comgr(:amd_comgr_action_info_set_logging), Cint, (UInt64, Bool), info[], true), :set_logging)
+        # comgr's codegen is unoptimized by default (849 instructions against 375 at -O3 for
+        # an objective kernel on gfx906)
+        opts = ["-O3"]
+        optp = [pointer(o) for o in opts]
+        GC.@preserve opts optp ccheck(
+            ccall(
+                comgr(:amd_comgr_action_info_set_option_list), Cint, (UInt64, Ptr{Ptr{UInt8}}, Csize_t),
+                info[], optp, length(optp)
+            ), :action_info_set_option_list
+        )
         for (step, action) in (
                 (1, AMD_COMGR_ACTION_CODEGEN_BC_TO_RELOCATABLE), (2, AMD_COMGR_ACTION_LINK_RELOCATABLE_TO_EXECUTABLE),
             )
             r = ccall(
-                (:amd_comgr_do_action, libcomgr), Cint, (Cint, UInt64, UInt64, UInt64),
+                comgr(:amd_comgr_do_action), Cint, (Cint, UInt64, UInt64, UInt64),
                 action, info[], sets[step][], sets[step + 1][]
             )
             r == 0 || error(
@@ -162,11 +200,11 @@ function compile(bc::Vector{UInt8}, isa::String)
         isempty(obj) && error("MiniAOT: comgr produced no code object for $isa")
         return obj
     finally
-        info[] == 0 || ccall((:amd_comgr_destroy_action_info, libcomgr), Cint, (UInt64,), info[])
+        info[] == 0 || ccall(comgr(:amd_comgr_destroy_action_info), Cint, (UInt64,), info[])
         for s in sets
-            s[] == 0 || ccall((:amd_comgr_destroy_data_set, libcomgr), Cint, (UInt64,), s[])
+            s[] == 0 || ccall(comgr(:amd_comgr_destroy_data_set), Cint, (UInt64,), s[])
         end
-        ccall((:amd_comgr_release_data, libcomgr), Cint, (UInt64,), data[])
+        ccall(comgr(:amd_comgr_release_data), Cint, (UInt64,), data[])
     end
 end
 
@@ -209,23 +247,27 @@ function codeobject(bc::Vector{UInt8}; fresh::Bool = false)
         isempty(obj) || return obj
     end
     obj = compile(bc, isa)
+    tmp = path * ".tmp" * string(getpid()) * "-" * string(rand(UInt64); base = 16)
     try
         mkpath(dir)
-        tmp = path * ".tmp" * string(getpid())
         write(tmp, obj)
         Base.Filesystem.rename(tmp, path)     # atomic: a concurrent reader sees all or nothing
     catch
+        try
+            rm(tmp; force = true)
+        catch
+        end
     end
     return obj
 end
 
 function _load(obj::Vector{UInt8}, entry::String)
     mod = Ref{Ptr{Cvoid}}(C_NULL)
-    r = GC.@preserve obj ccall((:hipModuleLoadData, libhip), Cint, (Ptr{Ptr{Cvoid}}, Ptr{UInt8}), mod, obj)
+    r = GC.@preserve obj ccall(hip(:hipModuleLoadData), Cint, (Ptr{Ptr{Cvoid}}, Ptr{UInt8}), mod, obj)
     r == 0 || return r, C_NULL
     fn = Ref{Ptr{Cvoid}}(C_NULL)
     check(
-        ccall((:hipModuleGetFunction, libhip), Cint, (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cstring), fn, mod[], entry),
+        ccall(hip(:hipModuleGetFunction), Cint, (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cstring), fn, mod[], entry),
         :hipModuleGetFunction
     )
     return Cint(0), fn[]

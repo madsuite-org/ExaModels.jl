@@ -7,8 +7,9 @@ run time. It can be used from Julia through
 [CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl), from Python through
 `cnlplib`, and from C or any language that can call C.
 
-A library compiled with `device = :cuda` also evaluates the model on an NVIDIA GPU, on
-device pointers. The same file serves both: the CPU entry points are always present.
+A library compiled with `device = :cuda` (or `device = :amdgpu`) also evaluates the model
+on an NVIDIA (or AMD) GPU, on device pointers. The same file serves both: the CPU entry
+points are always present.
 
 ExaModelsCompiler is registered; CNLPLib is installed from its repository:
 
@@ -124,7 +125,7 @@ compile_library("rosen", rosenbrock(), 10; device = :cuda, bundle = true)
 ```
 
 The library then exports, in addition to the CPU entry points, `P_device(id)` (1 for
-CUDA) and `P_obj_d`, `P_grad_d`, `P_cons_d`, `P_jac_d`, `P_hess_d`, which take device
+CUDA, 2 for ROCm/HIP; -1 for an invalid instance) and `P_obj_d`, `P_grad_d`, `P_cons_d`, `P_jac_d`, `P_hess_d`, which take device
 pointers (except the objective's output, one host `double`). The kernels are compiled to
 PTX at build time and take the problem size as an argument, so one library serves every
 instance size. At run time the library needs only the NVIDIA driver (`libcuda`); it uses
@@ -133,6 +134,26 @@ device pointers from either work.
 
 Prefer `CUDACore` over the `CUDA` umbrella package in the build environment: the
 umbrella brings in packages (through `CUDATools`) that `juliac` cannot trim.
+
+With AMDGPU and GPUCompiler loaded at build time, `device = :amdgpu` adds the same device
+tier for AMD GPUs (`P_device` returns 2):
+
+```julia
+using AMDGPU, GPUCompiler, ExaModels, ExaModelsCompiler
+
+compile_library("rosen", rosenbrock(), 10; device = :amdgpu, bundle = true)
+```
+
+The kernels are stored as LLVM bitcode with no target CPU, as PTX is for NVIDIA, so the
+library is not tied to the GPU it was built on. On first use it compiles each kernel for
+the GPU it finds (device 0), through ROCm's code-object manager, and caches the code
+object on disk in `~/.cache/examodels/amdgpu` (or `$XDG_CACHE_HOME/examodels/amdgpu`;
+`EXAMODELS_KERNEL_CACHE` sets another directory, or disables the cache when empty).
+Later processes load the cached code objects. At run time the library needs only ROCm
+(`libamdhip64` and `libamd_comgr`, found through `ROCM_PATH`, the loader's path or
+`/opt/rocm/lib`). Building needs an AMD GPU and ROCm on the build machine; each kernel is
+compiled for that GPU once, at build time, so a kernel ROCm cannot compile fails the
+build.
 
 From Julia, the same library gives a model whose vectors live on the GPU, for a GPU
 solver:

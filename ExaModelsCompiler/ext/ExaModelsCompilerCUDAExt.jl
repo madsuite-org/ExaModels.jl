@@ -42,7 +42,7 @@ const WITNESS = 1
 @inline _bid() = Int(blockIdx().x)
 @inline _lid() = Int(threadIdx().x)
 @inline _w(p::LP{T}, n::Int) where {T} = CuDeviceArray{T, 1, CUDACore.AS.Global}(p, (n,))
-@inline _atomic_add!(a, i, v) = (CUDACore.@atomic a[i] += v; nothing)
+Base.@propagate_inbounds _atomic_add!(a, i, v) = (CUDACore.@atomic a[i] += v; nothing)
 @inline _shared_f64() = CUDACore.CuStaticSharedArray(Float64, RANK1_SPAN)
 @inline _shared_i32() = CUDACore.CuStaticSharedArray(Int32, RANK1_SPAN)
 @inline _sync() = CUDACore.sync_threads()

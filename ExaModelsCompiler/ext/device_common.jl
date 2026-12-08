@@ -571,7 +571,7 @@ function _device_source_common(p::AbstractString, probe)
         pr("        end")
         pr("    end")
     end
-    pr("    # witness of the device tier: $WITNESS = $(DEVICE_NAME), device 0")
+    pr("    # witness of the device tier: $WITNESS = $(DEVICE_NAME)")
     pr("    Base.@ccallable function $(p)_device(id::Int64)::Int64")
     pr("        return _valid_$p(id) ? Int64($WITNESS) : Int64(-1)")
     pr("    end")
