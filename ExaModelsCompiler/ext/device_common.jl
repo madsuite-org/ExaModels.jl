@@ -7,9 +7,10 @@
 #     and in-block thread index), `_w(p, n)` (a device vector at a pointer),
 #     `_atomic_add!(a, i, v)`, `_shared_f64()` / `_shared_i32()` (block-shared arrays of
 #     `RANK1_SPAN` elements) and `_sync()` (block barrier);
-#   - `kernel_images(archs)`, returning `(; what, compile)`: a description of the target
-#     for the generated comment, and `compile(f, argtypes) -> (entry, state_bytes, image)`
-#     where `image` is what `MiniAOT.Kernel` takes (a String, or a Vector of them).
+#   - `kernel_images()`, returning `(; what, compile)`: a description of the target for the
+#     generated comment, and `compile(f, argtypes) -> (entry, state_bytes, image)`, where
+#     `image` (a String of text, or a Vector{UInt8}) is what the backend's MiniAOT driver
+#     layer loads.
 
 # ── device code ─────────────────────────────────────────────────────────────────
 @inline _it(r::UnitRange{Int}) = r
@@ -168,7 +169,7 @@ function k_rank1_chunk(
         while p <= hi
             if loc
                 sc[p - lo + 1] = 0.0
-                pos[rr_col[p] - c0 + 1] = Int32(p - lo + 1)
+                pos[rr_col[p] - c0 + 1] = (p - lo + 1) % Int32   # < RANK1_SPAN: no InexactError path
             else
                 scratch[off + p] = 0.0
             end
@@ -352,7 +353,7 @@ function _host_fallback_source(p::AbstractString)
     return String(take!(io))
 end
 
-function _device_source_common(p::AbstractString, probe, archs)
+function _device_source_common(p::AbstractString, probe)
     probe isa EM.ExaModelWithOracle && return _host_fallback_source(p)
     objs, cons = probe.objs, probe.cons
     (objs isa Tuple && cons isa Tuple) || error(
@@ -401,13 +402,15 @@ function _device_source_common(p::AbstractString, probe, archs)
 
     io = IOBuffer()
     pr(s...) = println(io, s...)
-    images = kernel_images(archs)
+    images = kernel_images()
     pr("    # ── device tier for `$p` ($(images.what)) ──")
     pr("    module KERNELS_$p")
     pr("    import ..MiniAOT")
     for (name, f, args) in kernels
         entry, sb, img = images.compile(f, args)
-        pr("    const $name = MiniAOT.Kernel($(repr(entry)), $sb, $(repr(img)))")
+        # text (PTX) as a string literal; binary as hex, which survives the source round trip
+        lit = img isa String ? repr(img) : "hex2bytes(\"$(bytes2hex(img))\")"
+        pr("    const $name = MiniAOT.Kernel($(repr(entry)), $sb, $lit)")
     end
     pr("    end")
     # Per-instance device state.  Block data types are read off the instance type,

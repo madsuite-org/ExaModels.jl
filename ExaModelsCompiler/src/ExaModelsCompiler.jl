@@ -335,10 +335,10 @@ the library needs only the NVIDIA driver. The CPU entry points are unchanged. Mo
 with buffered subexpressions are evaluated on the device too.
 
 `device = :amdgpu` (with AMDGPU and GPUCompiler loaded) adds the same callbacks for AMD
-GPUs. The kernels are HSA code objects, which are native to one GPU architecture: the
-`device_archs` keyword (a vector of names such as `["gfx906", "gfx90a"]`; default: the
-architecture of the build machine's GPU) lists the ones to build for, and the library
-loads the one matching the GPU it runs on, and at run time the library needs only the HIP runtime of ROCm.
+GPUs. The kernels are shipped as LLVM bitcode, as PTX is for NVIDIA, so one library runs
+on any AMD GPU: on first use the library compiles them for the GPU it finds, through
+ROCm's code-object manager (comgr), and caches the result on disk (see `MiniAOT` in
+`src/miniaot_amdgpu.jl`). At run time the library needs only ROCm.
 
 ## Several models in one library
 
@@ -358,10 +358,9 @@ function compile_library(
         readers = (),
         reports = (),
         device::Symbol = :cpu,
-        device_archs = nothing,
     )
     spec = _with_reports(_with_readers(_with_writers(_model_spec(prefix, core, argfun, args), writers), readers), reports)
-    r = _compile([spec], out, prefix, trim, bundle, verbose; device, device_archs)
+    r = _compile([spec], out, prefix, trim, bundle, verbose; device)
     # One model keeps the singular field it has always returned.
     return (; libpath = r.libpath, outdir = r.outdir, prefix = spec.prefix)
 end
@@ -416,7 +415,6 @@ function compile_library(
         readers = (),
         reports = (),
         device::Symbol = :cpu,
-        device_archs = nothing,
     )
     isempty(models) && throw(ArgumentError("give at least one `:name => core` model"))
     specs = ModelSpec[
@@ -459,7 +457,7 @@ function compile_library(
             for s in specs
     ]
     # The FILE is named after `out`; the models are named by their symbols.
-    r = _compile(specs, out, _default_out_prefix(out), trim, bundle, verbose; device, device_archs)
+    r = _compile(specs, out, _default_out_prefix(out), trim, bundle, verbose; device)
     return (; libpath = r.libpath, outdir = r.outdir, prefixes = [s.prefix for s in specs])
 end
 
@@ -691,11 +689,9 @@ end
 # the library's identity to a consumer resolving an `@name` or a bundle
 # directory, and distinct from the models' prefixes as soon as there is more
 # than one model.
-function _compile(specs::Vector{ModelSpec}, out, libname, trim, bundle, verbose; device::Symbol = :cpu, device_archs = nothing)
+function _compile(specs::Vector{ModelSpec}, out, libname, trim, bundle, verbose; device::Symbol = :cpu)
     outdir = _resolve_out(out, bundle)
     _check_device(device)
-    device === :amdgpu || device_archs === nothing ||
-        throw(ArgumentError("`device_archs` applies to `device = :amdgpu` only"))
     probes = Any[]
 
     # Instantiate here, in this process, before generating anything.  A core
@@ -728,7 +724,7 @@ function _compile(specs::Vector{ModelSpec}, out, libname, trim, bundle, verbose;
         push!(probes, probe)
     end
 
-    appdir = _generate_app(specs, libname; device, device_archs, probes, bundle)
+    appdir = _generate_app(specs, libname; device, probes, bundle)
     verbose &&
         @info "compile_library: generated app" appdir models = [s.prefix for s in specs]
 
@@ -1135,10 +1131,7 @@ end
 
 # ── Generating the app package ────────────────────────────────────────────────
 
-function _generate_app(
-        specs::Vector{ModelSpec}, libname::AbstractString; device::Symbol = :cpu, device_archs = nothing,
-        probes = (), bundle::Bool = false
-    )
+function _generate_app(specs::Vector{ModelSpec}, libname::AbstractString; device::Symbol = :cpu, probes = (), bundle::Bool = false)
     appdir = mktempdir(; prefix = "examodelscompiler_")
     modname = _modname(libname)
     srcdir = joinpath(appdir, "src")
@@ -1201,7 +1194,7 @@ function _generate_app(
         cp(joinpath(@__DIR__, "miniaot.jl"), joinpath(srcdir, "miniaot.jl"))
         cp(joinpath(@__DIR__, "miniaot_$device.jl"), joinpath(srcdir, "miniaot_driver.jl"))
         device_src = "    include(\"miniaot.jl\")\n" *
-            join((_device_source(Val(device), s.prefix, probe; archs = device_archs) for (s, probe) in zip(specs, probes)), "\n")
+            join((_device_source(Val(device), s.prefix, probe) for (s, probe) in zip(specs, probes)), "\n")
     end
     write(joinpath(srcdir, modname * ".jl"), _module_source(modname, specs, pkgs, device_src; first))
     return appdir
@@ -2410,7 +2403,7 @@ end
 # callbacks are unchanged: they still evaluate on the CPU in the same library.
 
 """
-    _device_source(::Val{device}, prefix, probe; archs = nothing) -> String
+    _device_source(::Val{device}, prefix, probe) -> String
 
 Library source for one model's device tier. Methods live in package extensions.
 """

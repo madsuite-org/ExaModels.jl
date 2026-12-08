@@ -90,9 +90,8 @@ function ptx(f, argtypes::Tuple)
     return String(m.captures[1]), _param_bytes(params[1]), asm
 end
 
-kernel_images(archs) = (; what = "ExaModelsCompilerCUDAExt; PTX $(PTX_ISA) for sm_$(PTX_ARCH.major)$(PTX_ARCH.minor)+", compile = ptx)
+kernel_images() = (; what = "ExaModelsCompilerCUDAExt; PTX $(PTX_ISA) for sm_$(PTX_ARCH.major)$(PTX_ARCH.minor)+", compile = ptx)
 
-ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe; archs = nothing) =
-    _device_source_common(p, probe, archs)
+ExaModelsCompiler._device_source(::Val{:cuda}, p::AbstractString, probe) = _device_source_common(p, probe)
 
 end # module

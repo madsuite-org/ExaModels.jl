@@ -44,8 +44,9 @@ _memset0(p::UInt64, nbytes::Integer) =
     check(ccall((:cuMemsetD8_v2, libcuda), Cint, (UInt64, UInt8, Csize_t), p, 0x00, nbytes), :cuMemsetD8_v2)
 
 function _function(image::Vector{UInt8}, entry::String)
+    ptx = vcat(image, 0x00)      # PTX is read as a NUL-terminated string
     mod = Ref{Ptr{Cvoid}}(C_NULL)
-    check(ccall((:cuModuleLoadData, libcuda), Cint, (Ptr{Ptr{Cvoid}}, Ptr{UInt8}), mod, image), :cuModuleLoadData)
+    check(ccall((:cuModuleLoadData, libcuda), Cint, (Ptr{Ptr{Cvoid}}, Ptr{UInt8}), mod, ptx), :cuModuleLoadData)
     fn = Ref{Ptr{Cvoid}}(C_NULL)
     check(
         ccall((:cuModuleGetFunction, libcuda), Cint, (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Cstring), fn, mod[], entry),

@@ -18,7 +18,8 @@ struct DriverError <: Exception
 end
 @inline check(r::Cint, call::Symbol) = (r == 0 || throw(DriverError(call, r)); nothing)
 
-# init(), synchronize(), _alloc, _free, _htod, _dtoh, _dtod, _memset0, _function, _launch
+# init(), synchronize(), _alloc, _free, _htod, _dtoh, _dtod, _memset0, _launch, and
+# _function(image, entry), which loads a kernel's image and returns its function handle
 include("miniaot_driver.jl")
 
 mutable struct Buffer{T}
@@ -69,29 +70,17 @@ end
 mutable struct Kernel
     entry::String
     state_bytes::Int
-    images::Vector{Vector{UInt8}}   # PTX (NUL-terminated), or one code object per GPU architecture
+    image::Vector{UInt8}         # what the driver layer loads: PTX, or LLVM bitcode
     func::Ptr{Cvoid}
 end
-Kernel(entry::String, state_bytes::Int, image::String) = Kernel(entry, state_bytes, [image])
-Kernel(entry::String, state_bytes::Int, images::Vector{String}) =
-    Kernel(entry, state_bytes, [Vector{UInt8}(i * "\0") for i in images], C_NULL)
+Kernel(entry::String, state_bytes::Int, image::Vector{UInt8}) = Kernel(entry, state_bytes, image, C_NULL)
+Kernel(entry::String, state_bytes::Int, image::String) = Kernel(entry, state_bytes, Vector{UInt8}(image))
 
-# The first image the driver accepts: a code object built for another architecture
-# fails to load, and the next one is tried.
 function getfunction(k::Kernel)
     k.func == C_NULL || return k.func
     init()
-    err = nothing
-    for image in k.images
-        try
-            k.func = GC.@preserve image _function(image, k.entry)
-            return k.func
-        catch e
-            e isa DriverError || rethrow()
-            err = e
-        end
-    end
-    throw(err::DriverError)
+    k.func = GC.@preserve k _function(k.image, k.entry)
+    return k.func
 end
 
 # zero-size arguments have no kernel parameter
