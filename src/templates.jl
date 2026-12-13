@@ -16,19 +16,22 @@ Adapt.adapt_storage(to::_BackendAdaptor, x::AbstractArray) = convert_array(x, to
 convert_function(f, ::Nothing) = f
 convert_function(f, backend) = adapt(_BackendAdaptor(backend), f)
 
-# Recursively replace Float64 with Float32 in scalars, containers, and the
-# fields of arbitrary structs. Used by backend extensions (Metal, oneAPI) that
-# either reject Float64 outright or perform poorly on it. Type-stable via
-# multiple dispatch on leaf types and Val(fieldcount(T)) on the generic struct
-# path.
-replace_float_64_by_32(x::Float64) = Float32(x)
-replace_float_64_by_32(x::Tuple) = map(replace_float_64_by_32, x)
-replace_float_64_by_32(x::NamedTuple) = map(replace_float_64_by_32, x)
-replace_float_64_by_32(x::AbstractArray{Float64}) = Float32.(x)
-replace_float_64_by_32(x::AbstractArray{T}) where {T} =
-    _contains_float64(T) ? replace_float_64_by_32.(x) : x
-@inline replace_float_64_by_32(x::T) where {T} =
-    _contains_float64(T) ? _rebuild_float_32(x, Val(fieldcount(T))) : x
+# Recursively replace Float64 with another floating-point type `S` in scalars,
+# containers, and the fields of arbitrary structs. Used by backend extensions
+# (Metal, oneAPI) that either reject Float64 outright or perform poorly on it:
+# `S` is Float32, or MultiFloats' Float32x2 on Metal when MultiFloats is loaded.
+# Type-stable via multiple dispatch on leaf types and Val(fieldcount(T)) on the
+# generic struct path.
+replace_float64(x::Float64, ::Type{S}) where {S} = S(x)
+replace_float64(x::Tuple, ::Type{S}) where {S} = map(y -> replace_float64(y, S), x)
+replace_float64(x::NamedTuple, ::Type{S}) where {S} = map(y -> replace_float64(y, S), x)
+replace_float64(x::AbstractArray{Float64}, ::Type{S}) where {S} = S.(x)
+replace_float64(x::AbstractArray{T}, ::Type{S}) where {T, S} =
+    _contains_float64(T) ? (y -> replace_float64(y, S)).(x) : x
+@inline replace_float64(x::T, ::Type{S}) where {T, S} =
+    _contains_float64(T) ? _rebuild_float(x, S, Val(fieldcount(T))) : x
+
+replace_float_64_by_32(x) = replace_float64(x, Float32)
 
 # Whether a Float64 can occur anywhere inside a value of type `T`. Values of
 # Float64-free types are returned as they are: there is nothing to rewrite, and
@@ -47,17 +50,17 @@ function _contains_float64(::Type{T}) where {T}
     isprimitivetype(T) && return false
     return any(_contains_float64, fieldtypes(T))
 end
-@inline _rebuild_float_32(x, ::Val{0}) = x
-@inline function _rebuild_float_32(x::T, ::Val{N}) where {T, N}
+@inline _rebuild_float(x, ::Type, ::Val{0}) = x
+@inline function _rebuild_float(x::T, ::Type{S}, ::Val{N}) where {T, S, N}
     # Rebuild via the type's unparameterized constructor (T.name.wrapper), so a
-    # parametric struct with Float64 fields reconstructs with Float32 ones.
-    # Try the explicit Float32 parameterization first, then constructor
-    # inference; structs whose constructors accept neither (e.g. concretely
-    # Float64-typed fields) are returned unchanged.
+    # parametric struct with Float64 fields reconstructs with fields of type S.
+    # Try the explicit S parameterization first, then constructor inference;
+    # structs whose constructors accept neither (e.g. concretely Float64-typed
+    # fields) are returned unchanged.
     W = T.name.wrapper
-    vals = ntuple(i -> replace_float_64_by_32(getfield(x, i)), Val(N))
+    vals = ntuple(i -> replace_float64(getfield(x, i), S), Val(N))
     try
-        return W{Float32}(vals...)
+        return W{S}(vals...)
     catch
         try
             return W(vals...)

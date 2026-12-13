@@ -1,7 +1,7 @@
 module UtilsTest
 
 using Test
-import ExaModels, NLPModelsIpopt
+import ExaModels, NLPModelsIpopt, MultiFloats
 import ..NLPTest: _exa_luksan_vlcek_model
 import ..BACKENDS
 
@@ -174,6 +174,22 @@ function runtests()
                     end
                 end
             end
+        end
+
+        @testset "replace_float64 to Float32x2" begin
+            F = MultiFloats.Float32x2
+            @test ExaModels.replace_float64(1.5, F) === F(1.5)
+            @test ExaModels.replace_float64(1.5f0, F) === 1.5f0
+            @test ExaModels.replace_float64(3, F) === 3
+            @test ExaModels.replace_float64((1.0, 2, "x"), F) === (F(1.0), 2, "x")
+            @test eltype(ExaModels.replace_float64([1.0, 2.0], F)) === F
+            # Float32x2 keeps what Float32 loses: 1 + 2^-30 is not a Float32
+            @test ExaModels.replace_float64(1 + 2.0^-30, F) - 1 == F(2.0^-30)
+            @test Float32(1 + 2.0^-30) - 1 == 0
+            b = ExaModels.replace_float64(_RFTestBus{Float64}(1, 1.1, 0.9, :b1), F)
+            @test b isa _RFTestBus{F} && b.vmax === F(1.1) && b.name === :b1
+            # ExaModelsMetal stores Float64 data as Float32x2 when this extension is loaded
+            @test Base.get_extension(ExaModels, :ExaModelsMultiFloats) !== nothing
         end
 
         @testset "replace_float_64_by_32" begin
