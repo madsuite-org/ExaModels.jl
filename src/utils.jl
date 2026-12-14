@@ -160,7 +160,7 @@ function NLPModels.obj(m::WrapperNLPModel, x::AbstractVector)
     copyto!(m.x_result, x)
     copyto!(m.x_buffer, m.x_result)
     o = NLPModels.obj(m.inner, m.x_buffer)
-    return o
+    return convert(eltype(m.x_result), o)   # the inner model's type may differ
 end
 function NLPModels.cons!(m::WrapperNLPModel, x::AbstractVector, g::AbstractVector)
     copyto!(m.x_result, x)
