@@ -176,6 +176,17 @@ function runtests()
             end
         end
 
+        @testset "WrapperNLPModel returns its own type" begin
+            # a solver asserts that the objective has the model's type (MadNLP 0.12)
+            c = ExaModels.ExaCore(Float32)
+            c, x = ExaModels.add_var(c, 2; start = 1.0)
+            c, _ = ExaModels.add_obj(c, x[i]^2 for i in 1:2)
+            w = ExaModels.WrapperNLPModel(ExaModels.ExaModel(c))
+            @test eltype(w.meta.x0) === Float64
+            o = ExaModels.NLPModels.obj(w, [1.0, 2.0])
+            @test o isa Float64 && o == 5.0
+        end
+
         @testset "replace_float_64_by_32" begin
             # Scalar leaf
             @test ExaModels.replace_float_64_by_32(1.5) === 1.5f0

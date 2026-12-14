@@ -34,14 +34,14 @@ function _jump_luksan_vlcek_model(backend, N; M = 1)
     jm = JuMP.Model()
 
     JuMP.@variable(jm, x[i=1:N, j=1:M], start = mod(i, 2) == 1 ? -1.2 : 1.0)
-    JuMP.@NLconstraint(
+    JuMP.@constraint(
         jm,
         s[i=1:(N-2), j=1:M],
         3x[i+1, j]^3 + 2x[i+2, j] - 5 +
         sin(x[i+1, j] - x[i+2, j])sin(x[i+1, j] + x[i+2, j]) +
         4x[i+1, j] - x[i, j]exp(x[i, j] - x[i+1, j]) - 3 == 0.0
     )
-    JuMP.@NLobjective(
+    JuMP.@objective(
         jm,
         Min,
         sum(100(x[i-1, j]^2 - x[i, j])^2 + (x[i-1, j] - 1)^2 for i = 2:N, j = 1:M)
