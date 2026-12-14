@@ -421,9 +421,57 @@ function test_subexpr_reduced_0based_nested(backend)
     return @test solution(result, x) ≈ ones(T + 1, N + 1) atol = sol_tolerance(eltype(c.x0)) rtol = sol_tolerance(eltype(c.x0))
 end
 
-"""
-Run all subexpression tests.
-"""
+# Lookups below a parameter, a sum, a product and an `add_con!` slot, and in a
+# first-stage constraint of a two-stage core, are hoisted like a lookup below a
+# variable.  The references are the same functions written out by hand.
+function test_subexpr_lookup_node_kinds(backend)
+    p, x0, θ0 = [3, 1, 2], [1.0, 2.0, 3.0], [10.0, 20.0, 30.0]
+    xp, θp = x0[p], θ0[p]
+    for concrete in (Val(false), Val(true))
+        @testset "concrete = $concrete" begin
+            c = ExaCore(; backend, concrete)
+            @add_var(c, x, 3; start = x0)
+            @add_par(c, θ, θ0)
+            @add_expr(c, t, θ[k] * x[k] for k in p)
+            @add_expr(c, s, sum(j * x[k] for j in 1:2) for k in p)
+            @add_expr(c, r, prod(x[k] + j for j in 1:2) for k in p)
+            @add_obj(c, i * t[i] for i in 1:3)
+            @add_con(c, g, s[i] for i in 1:3)
+            @add_con!(c, g[i] += t[i] for i in 1:3)
+            @add_con(c, r[i] for i in 1:3)
+            m = ExaModel(c)
+            xm = m.meta.x0
+            @test NLPModels.obj(m, xm) ≈ sum(i * θp[i] * xp[i] for i in 1:3)
+            @test Array(NLPModels.cons(m, xm)) ≈
+                vcat(3 .* xp .+ θp .* xp, (xp .+ 1) .* (xp .+ 2))
+            gwant = zeros(3)
+            for i in 1:3
+                gwant[p[i]] += i * θp[i]
+            end
+            @test Array(NLPModels.grad(m, xm)) ≈ gwant
+        end
+    end
+
+    n = ExaModels.DataLookup(p, ExaModels.DataSource())
+    @test ExaModels._short_type(n) == "DataLookup"
+    @test occursin("iter[", sprint(show, n))
+
+    # an axis that is a range but not a unit range is refused, not substituted
+    c = ExaCore()
+    c, x = add_var(c, 3)
+    c, ys = add_expr(c, x[k] for k in 1:2:3)
+    @test_throws ArgumentError add_obj(c, ys[i] for i in 1:2)
+
+    backend === nothing || return nothing
+    c = ExaModels.TwoStageExaCore(2)
+    c, d = add_var(c, 3; start = x0)
+    c, yd = add_expr(c, d[k] for k in p)
+    c, _ = add_obj(c, d[i]^2 for i in 1:3)
+    c, _ = add_con(c, yd[i] for i in 1:3)
+    m = ExaModel(c)
+    return @test NLPModels.cons(m, m.meta.x0) ≈ xp
+end
+
 # An expression over an iterator whose elements are not their own indices: `y[i]`
 # must take the i-th element of the iterator (#293).  The reference writes the
 # same model with the looked-up values zipped into the generators' data.
@@ -542,6 +590,9 @@ function test_subexpr_looked_up_elements(backend)
     return @test NLPModels.obj(m, m.meta.lvar) ≈ sum(i * x0[p[i]] for i in 1:3)
 end
 
+"""
+Run all subexpression tests.
+"""
 function test_subexpr(backend)
     # @testset "Subexpr basic (lifted)" begin
     #     test_subexpr_basic(backend)
@@ -595,8 +646,12 @@ function test_subexpr(backend)
         test_subexpr_concrete_index_constant_term(backend)
     end
 
-    return @testset "Subexpr over looked-up elements" begin
+    @testset "Subexpr over looked-up elements" begin
         test_subexpr_looked_up_elements(backend)
+    end
+
+    return @testset "Subexpr lookups below other node kinds" begin
+        test_subexpr_lookup_node_kinds(backend)
     end
 
 end
