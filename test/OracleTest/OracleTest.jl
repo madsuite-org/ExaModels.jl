@@ -857,7 +857,7 @@ function _assemble_scalar_fixture_hess(m; withy = true)
     else
         NLPModels.hess_coord!(m, xv, vals; obj_weight = 0.5)
     end
-    H = zeros(2, 2)
+    H = zeros(eltype(vals), 2, 2)   # the model's type, which may be an emulated double
     for (i, j, vv) in zip(Array(rows), Array(colsv), Array(vals))
         H[i, j] += vv
     end
@@ -950,7 +950,7 @@ function test_scalar_oracle_explicit_hess(backend)
         copyto!(xv2, [1.0, 2.0])
         vals = similar(m2.meta.x0, 4)
         NLPModels.hess_coord!(m2, xv2, vals; obj_weight = 0.5)
-        H2 = zeros(2, 2)
+        H2 = zeros(eltype(vals), 2, 2)   # the model's type, which may be an emulated double
         for (i, j, vv) in zip(Array(rows), Array(colsv), Array(vals))
             H2[i, j] += vv
         end

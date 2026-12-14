@@ -14,8 +14,13 @@ function get_power_data_ref(filename)
     return PowerModels.build_ref(data)[:it][:pm][:nw][0]
 end
 
+# the data in the number type of the core `__exa_ac_power_model` builds (`ExaCore(; backend)`),
+# so that a backend that maps the core's type (Metal: Float64 to an emulated double) gets
+# the data in that type rather than rounded to Float32
 convert_data(data::N, backend) where {names,N<:NamedTuple{names}} =
-    NamedTuple{names}(ExaModels.convert_array(d, backend) for d in data)
+    NamedTuple{names}(
+        ExaModels.convert_array(d, backend, ExaModels.default_T(backend)) for d in data
+    )
 parse_ac_power_data(filename, backend) =
     convert_data(parse_ac_power_data(filename), backend)
 
