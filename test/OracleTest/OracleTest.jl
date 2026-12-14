@@ -992,12 +992,34 @@ function test_scalar_oracle_hessian(backend)
     end
 end
 
+# A core is reused: compile_library builds models from one core more than once, and so may
+# any caller. Building a model must leave the core's constraint data as it found it.
+function test_core_not_mutated()
+    return @testset "building a model leaves the core unchanged" begin
+        c = ExaCore(Float64)
+        c, x = add_var(c, 2; start = [0.5, 0.5])
+        c, _ = add_con(c, x[1] + x[2]; lcon = 1.0, ucon = 1.0)
+        c = constraint(c, VectorNonlinearOracle(;
+            nvar = 2, ncon = 1, nnzj = 1, jac_rows = [1], jac_cols = [1],
+            lcon = [0.0], ucon = [2.0],
+            f! = (cv, xv) -> (cv[1] = xv[1]; nothing), jac! = (vv, xv) -> (vv[1] = 1.0; nothing)))
+        n0 = (length(c.y0), length(c.lcon), length(c.ucon))
+        m1 = ExaModel(c)
+        @test (length(c.y0), length(c.lcon), length(c.ucon)) == n0
+        m2 = ExaModel(c)
+        @test m2.meta.ncon == m1.meta.ncon == 2
+        @test m2.meta.lcon == m1.meta.lcon == [1.0, 0.0]
+        @test m2.meta.ucon == m1.meta.ucon == [1.0, 2.0]
+    end
+end
+
 function runtests()
     return @testset "OracleTest" begin
         @testset "VectorNonlinearOracle type checks" begin
             test_model_type()
         end
         test_scalar_oracle_constructor_errors()
+        test_core_not_mutated()
 
         for backend in BACKENDS
             @testset "backend=$backend" begin

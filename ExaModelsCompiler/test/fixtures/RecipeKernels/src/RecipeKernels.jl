@@ -16,7 +16,7 @@ recompiles, whereas a closure carries a gensym that is not.
 """
 module RecipeKernels
 
-export alternating, offsets, doubled_args, parsed_args, table2d, datant, summary_writer
+export oracle_f, oracle_grad!, oracle_hess!, alternating, offsets, doubled_args, parsed_args, table2d, datant, summary_writer, const_start, short_start, instance_report, solution_report, count_report
 
 "Alternating starting point — the shape a per-index start generator takes."
 @inline alternating(i) = isodd(i) ? -1.2 : 1.0
@@ -51,22 +51,65 @@ datant(n) = (
     tab = [(i, j, 0.5 + i) for i in 1:n, j in 1:3],
 )
 
+"A report about an instance: its size (the reports tier)."
+instance_report(arg, model) = string("instance: nvar ", model.meta.nvar, " ncon ", model.meta.ncon)
+
+"Not a report: returns a number, which `compile_library` refuses."
+count_report(arg, model) = model.meta.nvar
+
+"A report about a solution: its status, objective and the sums of the multipliers."
+solution_report(arg, model, x, y, zl, zu; objective::Float64 = NaN, status::AbstractString = "") =
+    string("solution: ", status, " ", objective, " ", sum(y), " ", sum(zl), " ", sum(zu))
+
 "A solution writer for the writer surface: records what it was handed, so the
 test can check every argument crossed the boundary."
-function summary_writer(out::AbstractString, arg, model, x, y, zl, zu;
-                        objective::Float64 = NaN, status::AbstractString = "")
+function summary_writer(
+        out::AbstractString, arg, model, x, y, zl, zu;
+        objective::Float64 = NaN, status::AbstractString = ""
+    )
     # `open(f, path, mode)` splats its arguments, which `--trim=safe` refuses.
     io = open(out, "w")
     try
         # One string: a long `println` argument list is a `Vararg` call trim cannot resolve.
-        words = (string(arg), string(model.meta.nvar), string(length(x)), string(sum(x)),
-                 string(length(y)), string(sum(y)), string(sum(zl)), string(sum(zu)),
-                 string(objective), String(status))
+        words = (
+            string(arg), string(model.meta.nvar), string(length(x)), string(sum(x)),
+            string(length(y)), string(sum(y)), string(sum(zl)), string(sum(zu)),
+            string(objective), String(status),
+        )
         println(io, join(words, ' '))
     finally
         close(io)
     end
     return out
 end
+
+"A start reader, in the NLPModels sign convention: one number `v` read from the file
+gives `x0 = v`, `y0 = v`, `zl = v`, `zu = 2v`."
+function const_start(path::AbstractString, model)
+    io = open(path)
+    v = try
+        parse(Float64, readline(io))
+    finally
+        close(io)
+    end
+    n, m = model.meta.nvar, model.meta.ncon
+    return (fill(v, n), fill(v, m), fill(v, n), fill(2v, n))
+end
+
+# Callbacks of a scalar oracle objective term, (x1 - 1)^4 + x2^2 x3: named functions a
+# modelling library owns, which the compiled library must carry and call.
+oracle_f(x) = (x[1] - 1)^4 + x[2]^2 * x[3]
+function oracle_grad!(g, x)
+    g[1] = 4 * (x[1] - 1)^3; g[2] = 2 * x[2] * x[3]; g[3] = x[2]^2
+    return g
+end
+"Lower triangle at (1,1), (2,2), (3,2)."
+function oracle_hess!(h, x)
+    h[1] = 12 * (x[1] - 1)^2; h[2] = 2 * x[3]; h[3] = 2 * x[2]
+    return h
+end
+
+"A start reader that returns one entry too few."
+short_start(path::AbstractString, model) = zeros(model.meta.nvar - 1)
 
 end # module

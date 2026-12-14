@@ -1,0 +1,22 @@
+name = "BufferedApp"
+uuid = "5b0d7e2a-3c41-4f8e-9a6d-1e2f3a4b5c6d"
+version = "0.1.0"
+
+[deps]
+ExaModels = "1037b233-b668-4ce9-9b63-f9f681f55dd2"
+NLPModelsIpoptLite = "48c312a9-6620-4177-b859-0e15058d61ee"
+
+[sources]
+ExaModels = {path = "../.."}
+NLPModelsIpoptLite = {path = "../NLPModelsIpoptLite.jl"}
+
+# Libiconv_jll 1.18.1 and XML2_jll 2.15.5 moved to LazyJLLWrappers, whose lazy `__init__`
+# juliac --trim cannot compile (unresolved `dlopen(::LazyLibrary)`); they arrive through
+# Hwloc_jll. Held at their last JLLWrappers releases.
+[weakdeps]
+Libiconv_jll = "94ce4f54-9a6c-5748-9c1c-f9c7231a4531"
+XML2_jll = "02c8fc9c-b97f-50b9-bbe4-9be30ff0a78a"
+
+[compat]
+Libiconv_jll = "=1.18.0"
+XML2_jll = "=2.15.4"

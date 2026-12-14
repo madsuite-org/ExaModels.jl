@@ -217,6 +217,11 @@ function exa_ac_power_model(backend, filename)
     return m
 end
 
+# NLPModelsJuMP orders constraints by the type of their set, so every constraint
+# is written as a nonlinear expression in an interval: the constraints then keep
+# the order in which they are added, which is the order of the ExaModels model.
+_nl_constraint(model, f, lo, hi) = JuMP.@constraint(model, lo <= JuMP.@force_nonlinear(f + 0.0) <= hi)
+
 function _jump_ac_power_model(backend, filename)
 
     ref = get_power_data_ref(filename)
@@ -253,7 +258,7 @@ function _jump_ac_power_model(backend, filename)
         ref[:branch][l]["rate_a"]
     )
 
-    JuMP.@NLobjective(
+    JuMP.@objective(
         model,
         Min,
         sum(
@@ -274,7 +279,7 @@ function _jump_ac_power_model(backend, filename)
     c10 = []
 
     for (i, bus) in ref[:ref_buses]
-        push!(c1, JuMP.@NLconstraint(model, va[i] == 0))
+        push!(c1, _nl_constraint(model, va[i], 0.0, 0.0))
     end
 
     # Branch power flow physics and limit constraints
@@ -303,12 +308,11 @@ function _jump_ac_power_model(backend, filename)
         # From side of the branch flow
         push!(
             c2,
-            JuMP.@NLconstraint(
+            _nl_constraint(
                 model,
-                p_fr ==
-                (g + g_fr) / ttm * vm_fr^2 +
-                (-g * tr + b * ti) / ttm * (vm_fr * vm_to * cos(va_fr - va_to)) +
-                (-b * tr - g * ti) / ttm * (vm_fr * vm_to * sin(va_fr - va_to))
+                p_fr - ((g + g_fr) / ttm * vm_fr^2 + (-g * tr + b * ti) / ttm * (vm_fr * vm_to * cos(va_fr - va_to)) + (-b * tr - g * ti) / ttm * (vm_fr * vm_to * sin(va_fr - va_to))),
+                0.0,
+                0.0,
             )
         )
     end
@@ -336,12 +340,11 @@ function _jump_ac_power_model(backend, filename)
 
         push!(
             c3,
-            JuMP.@NLconstraint(
+            _nl_constraint(
                 model,
-                q_fr ==
-                -(b + b_fr) / ttm * vm_fr^2 -
-                (-b * tr - g * ti) / ttm * (vm_fr * vm_to * cos(va_fr - va_to)) +
-                (-g * tr + b * ti) / ttm * (vm_fr * vm_to * sin(va_fr - va_to))
+                q_fr - (-(b + b_fr) / ttm * vm_fr^2 - (-b * tr - g * ti) / ttm * (vm_fr * vm_to * cos(va_fr - va_to)) + (-g * tr + b * ti) / ttm * (vm_fr * vm_to * sin(va_fr - va_to))),
+                0.0,
+                0.0,
             )
         )
     end
@@ -370,12 +373,11 @@ function _jump_ac_power_model(backend, filename)
 
         push!(
             c4,
-            JuMP.@NLconstraint(
+            _nl_constraint(
                 model,
-                p_to ==
-                (g + g_to) * vm_to^2 +
-                (-g * tr - b * ti) / ttm * (vm_to * vm_fr * cos(va_to - va_fr)) +
-                (-b * tr + g * ti) / ttm * (vm_to * vm_fr * sin(va_to - va_fr))
+                p_to - ((g + g_to) * vm_to^2 + (-g * tr - b * ti) / ttm * (vm_to * vm_fr * cos(va_to - va_fr)) + (-b * tr + g * ti) / ttm * (vm_to * vm_fr * sin(va_to - va_fr))),
+                0.0,
+                0.0,
             )
         )
     end
@@ -403,12 +405,11 @@ function _jump_ac_power_model(backend, filename)
 
         push!(
             c5,
-            JuMP.@NLconstraint(
+            _nl_constraint(
                 model,
-                q_to ==
-                -(b + b_to) * vm_to^2 -
-                (-b * tr + g * ti) / ttm * (vm_to * vm_fr * cos(va_to - va_fr)) +
-                (-g * tr - b * ti) / ttm * (vm_to * vm_fr * sin(va_to - va_fr))
+                q_to - (-(b + b_to) * vm_to^2 - (-b * tr + g * ti) / ttm * (vm_to * vm_fr * cos(va_to - va_fr)) + (-g * tr - b * ti) / ttm * (vm_to * vm_fr * sin(va_to - va_fr))),
+                0.0,
+                0.0,
             )
         )
     end
@@ -418,10 +419,7 @@ function _jump_ac_power_model(backend, filename)
         va_to = va[branch["t_bus"]]
         push!(
             c6,
-            JuMP.@NLconstraint(
-                model,
-                branch["angmin"] <= va_fr - va_to <= branch["angmax"]
-            )
+            _nl_constraint(model, va_fr - va_to, branch["angmin"], branch["angmax"])
         )
     end
 
@@ -431,14 +429,14 @@ function _jump_ac_power_model(backend, filename)
 
         p_fr = p[f_idx]
         q_fr = q[f_idx]
-        push!(c7, JuMP.@NLconstraint(model, p_fr^2 + q_fr^2 <= branch["rate_a"]^2))
+        push!(c7, _nl_constraint(model, p_fr^2 + q_fr^2 - branch["rate_a"]^2, -Inf, 0.0))
     end
     for (i, branch) in ref[:branch]
         t_idx = (i, branch["t_bus"], branch["f_bus"])
 
         p_to = p[t_idx]
         q_to = q[t_idx]
-        push!(c8, JuMP.@NLconstraint(model, p_to^2 + q_to^2 <= branch["rate_a"]^2))
+        push!(c8, _nl_constraint(model, p_to^2 + q_to^2 - branch["rate_a"]^2, -Inf, 0.0))
     end
 
     for (i, bus) in ref[:bus]
@@ -446,12 +444,11 @@ function _jump_ac_power_model(backend, filename)
         bus_shunts = [ref[:shunt][s] for s in ref[:bus_shunts][i]]
         push!(
             c9,
-            JuMP.@NLconstraint(
+            _nl_constraint(
                 model,
-                sum(p[a] for a in ref[:bus_arcs][i]) ==
-                sum(pg[g] for g in ref[:bus_gens][i]) -
-                sum(load["pd"] for load in bus_loads) -
-                sum(shunt["gs"] for shunt in bus_shunts) * vm[i]^2
+                sum(p[a] for a in ref[:bus_arcs][i]; init = 0.0) - (sum(pg[g] for g in ref[:bus_gens][i]; init = 0.0) - sum(load["pd"] for load in bus_loads; init = 0.0) - sum(shunt["gs"] for shunt in bus_shunts; init = 0.0) * vm[i]^2),
+                0.0,
+                0.0,
             )
         )
     end
@@ -461,12 +458,11 @@ function _jump_ac_power_model(backend, filename)
         bus_shunts = [ref[:shunt][s] for s in ref[:bus_shunts][i]]
         push!(
             c10,
-            JuMP.@NLconstraint(
+            _nl_constraint(
                 model,
-                sum(q[a] for a in ref[:bus_arcs][i]) ==
-                sum(qg[g] for g in ref[:bus_gens][i]) -
-                sum(load["qd"] for load in bus_loads) +
-                sum(shunt["bs"] for shunt in bus_shunts) * vm[i]^2
+                sum(q[a] for a in ref[:bus_arcs][i]; init = 0.0) - (sum(qg[g] for g in ref[:bus_gens][i]; init = 0.0) - sum(load["qd"] for load in bus_loads; init = 0.0) + sum(shunt["bs"] for shunt in bus_shunts; init = 0.0) * vm[i]^2),
+                0.0,
+                0.0,
             )
         )
     end

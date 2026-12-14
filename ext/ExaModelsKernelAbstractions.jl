@@ -3,7 +3,7 @@ module ExaModelsKernelAbstractions
 import Adapt
 import ExaModels: ExaModels, NLPModels
 import ExaModels: _LongTuple
-import KernelAbstractions: KernelAbstractions, @kernel, @index, @Const, @groupreduce, synchronize, CPU
+import KernelAbstractions: KernelAbstractions, @kernel, @index, @Const, @groupreduce, @localmem, @synchronize, synchronize, CPU
 import PrecompileTools
 
 function getitr(gen::UnitRange{Int64})

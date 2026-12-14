@@ -191,8 +191,34 @@ function _test_backend_matches_host(backend)
     return
 end
 
+# Between 12 and 32 objective blocks the dispatch recursion still runs, and
+# `juliac --trim=safe` needs every walk to be inferred. Twenty structurally
+# distinct blocks, so none are merged.
+function _test_medium_obj_inferred()
+    n = 8
+    c = ExaCore()
+    c, x = add_var(c, n; start = 0.3)
+    for a in FUNCS, b in FUNCS
+        c, _ = add_obj(c, a(b(x[i])) for i in 1:n)
+    end
+    for a in FUNCS
+        c, _ = add_obj(c, a(x[i]) * x[i + 1] for i in 1:(n - 1))
+    end
+    m = ExaModel(c)
+    @test 12 <= length(m.objs) <= 32
+    x0 = copy(m.meta.x0) .+ 0.01
+    o = @inferred NLPModels.obj(m, x0)
+    ref = sum(a(b(v)) for a in FUNCS, b in FUNCS for v in x0) +
+        sum(a(x0[i]) * x0[i + 1] for a in FUNCS for i in 1:(n - 1))
+    @test o ≈ ref
+    return
+end
+
 function runtests()
     return @testset "Long block tuples" begin
+        @testset "objective walk inferred for 12 to 32 blocks" begin
+            _test_medium_obj_inferred()
+        end
         @testset "host loop walk against finite differences" begin
             _test_host()
         end

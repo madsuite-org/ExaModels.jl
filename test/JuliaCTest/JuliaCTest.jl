@@ -5,6 +5,7 @@ using Test, JuliaC
 const LUKSANVLCEK_APP_DIR = abspath(joinpath(@__DIR__, "..", "LuksanVlcekApp.jl"))
 const COPS_APP_DIR = abspath(joinpath(@__DIR__, "..", "COPSApp.jl"))
 const ORACLE_APP_DIR = abspath(joinpath(@__DIR__, "..", "OracleApp.jl"))
+const BUFFERED_APP_DIR = abspath(joinpath(@__DIR__, "..", "BufferedApp.jl"))
 
 # Compile app_dir into an executable at exe_path using the JuliaC programmatic API.
 # Returns true on success, false if JuliaC API is not available.
@@ -168,6 +169,30 @@ function runtests()
 
             if compiled
                 @testset "AOT exe: oracle NLP" begin
+                    out = IOBuffer()
+                    result = run(pipeline(ignorestatus(`$exe_path`); stdout = out, stderr = out))
+                    @test success(result)
+                    @test contains(String(take!(out)), "Ipopt status : 0")
+                end
+                rm(exe_path; force = true)
+            end
+        end
+
+        # ── BufferedApp ───────────────────────────────────────────────────────────
+        # Buffered subexpressions in two stages of different types: the Jacobian and
+        # Hessian structure builders must be trim-safe over a mixed stage tuple.
+        @testset "BufferedApp" begin
+            exe_path = joinpath(tempdir(), "buffered_aot_test" * (Sys.iswindows() ? ".exe" : ""))
+
+            compiled = false
+            @testset "juliac compiles BufferedApp" begin
+                compiled = _compile_exe(BUFFERED_APP_DIR, exe_path)
+                @test compiled skip = !_HAS_JULIAC_API
+                compiled && @test isfile(exe_path)
+            end
+
+            if compiled
+                @testset "AOT exe: buffered NLP" begin
                     out = IOBuffer()
                     result = run(pipeline(ignorestatus(`$exe_path`); stdout = out, stderr = out))
                     @test success(result)

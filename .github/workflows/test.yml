@@ -154,7 +154,10 @@ jobs:
         julia --startup-file=no --color=yes --project=./test -e '
           using Pkg
           Pkg.Registry.update()
-          Pkg.add("${{ matrix.backend == 'cuda' && 'CUDA' || matrix.backend == 'amdgpu' && 'AMDGPU' || 'oneAPI' }}")
+          b = "${{ matrix.backend == 'cuda' && 'CUDA' || matrix.backend == 'amdgpu' && 'AMDGPU' || 'oneAPI' }}"
+          # AMDGPU 2.12 cannot load HIP on the gfx906 runners (could not load symbol
+          # "hipDeviceGet"); 2.11 works there.
+          b == "AMDGPU" ? Pkg.add(name = b, version = "2.11") : Pkg.add(b)
           Pkg.develop(path=".")
           Pkg.instantiate()'
     - name: Run tests
@@ -192,7 +195,9 @@ jobs:
         julia-arch: [aarch64]
         os: [macos-latest]
         backend: ['metal']
-    runs-on: ['self-hosted', 'gpu', '${{ matrix.backend }}']
+    # GitHub-hosted Apple-silicon runner: Metal.jl is functional on its
+    # paravirtualized GPU.
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -200,6 +205,7 @@ jobs:
         uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.julia-version }}
+      - uses: julia-actions/cache@v2
       # The backend packages are added in the same resolution as the package
       # and its test deps, before develop/instantiate: a later Pkg.add that
       # moves an indirect dependency fails on Julia 1.13.2 with "Unknown
@@ -289,8 +295,8 @@ jobs:
       - name: Instantiate
         working-directory: benchmark
         run: |
-          julia --startup-file=no --project=main    -e 'using Pkg; Pkg.Registry.update(); Pkg.add("AMDGPU"); Pkg.instantiate()'
-          julia --startup-file=no --project=current -e 'using Pkg; Pkg.Registry.update(); Pkg.add("AMDGPU"); Pkg.instantiate()'
+          julia --startup-file=no --project=main    -e 'using Pkg; Pkg.Registry.update(); Pkg.add(name = "AMDGPU", version = "2.11"); Pkg.instantiate()'
+          julia --startup-file=no --project=current -e 'using Pkg; Pkg.Registry.update(); Pkg.add(name = "AMDGPU", version = "2.11"); Pkg.instantiate()'
       - name: Run benchmark (main)
         working-directory: benchmark
         run: julia --startup-file=no runbenchmark.jl main amdgpu
@@ -364,9 +370,7 @@ jobs:
 
   # ExaModelsCompiler compiles a model into a native shared library with juliac, so it
   # is platform-specific in a way the rest of the package is not. Not on GPU
-  # runners, where it is not expected to work yet, and not on Windows: juliac
-  # implements runtime privatization only for Linux and macOS, so a library
-  # compiled there cannot be loaded back into Julia (see `compile_library`).
+  # runners, where it is not expected to work yet.
   examodelscompiler:
     strategy:
       fail-fast: false
@@ -374,33 +378,42 @@ jobs:
         include:
           - runner: '["self-hosted","Linux","shin-compute"]'
             name: linux
-          - runner: '["self-hosted","macOS"]'
+          - runner: '"macos-latest"'
             name: macos
+          - runner: '"ubuntu-24.04-arm"'
+            name: linux-aarch64
+          - runner: '"windows-latest"'
+            name: windows
     name: examodelscompiler (${{ matrix.name }})
     runs-on: ${{ fromJSON(matrix.runner) }}
     steps:
       - uses: actions/checkout@v4
       # The Python consumer is an unrelated package and not a Julia dependency;
-      # the test finds it through CNLPMODELS_PY and skips the leg if absent.
+      # the test finds it through CNLPLIB_PY and skips the leg if absent.
       - uses: actions/checkout@v4
         with:
-          repository: madsuite-org/cnlpmodels-py
-          ref: master
-          path: cnlpmodels-py
+          repository: madsuite-org/cnlplib
+          path: cnlplib
       - uses: julia-actions/setup-julia@v3
         with:
           version: '1'
-      # No julia-actions/cache here: both legs are self-hosted with
-      # persistent per-runner depots, so a GitHub cache round-trip is pure
-      # overhead (and one gigabyte-scale save stalled the mac leg for 15 min).
-      # No `setup-python` here: both legs are self-hosted, and that action
-      # assumes the hosted layout — it tries to write to `/Users/runner`, which
-      # on a self-hosted Mac does not exist (`mkdir: Permission denied`), and
-      # takes the job with it. The runners have their own Python; the test
-      # probes for one with numpy and skips that leg when it finds none.
+      # The linux leg is self-hosted, with a persistent per-runner depot and
+      # its own Python: no cache and no `setup-python` there (the action
+      # assumes the hosted layout). The mac leg runs on a GitHub-hosted
+      # runner, which needs both. The test probes for a Python with numpy and
+      # skips that leg when it finds none.
+      - uses: julia-actions/cache@v2
+        if: matrix.name != 'linux'
+      - uses: actions/setup-python@v5
+        if: matrix.name != 'linux'
+        with:
+          python-version: '3.12'
+      - name: Install numpy
+        if: matrix.name != 'linux'
+        run: python -m pip install numpy
       - name: Run ExaModelsCompiler tests
         env:
-          CNLPMODELS_PY: ${{ github.workspace }}/cnlpmodels-py/src
+          CNLPLIB_PY: ${{ github.workspace }}/cnlplib/interfaces/cnlplib-py/src
         # The linux leg is instrumented so ExaModelsCompiler/src reaches the coverage
         # report; the mac leg runs the same tests uninstrumented.
         run: |
