@@ -205,7 +205,7 @@ _hdrpass_fixedvar_val(::Type{SecondAdjointNode2{F, T, I1, I2}}) where {F, T, I1,
 
 @inline replace_T(t, n::AbstractNode) = n
 @inline replace_T(t, n::Real) = n
-@inline replace_T(t, n::AbstractFloat) = t(n)
+@inline replace_T(t, n::AbstractFloat) = t(n)   # a literal of the model function, on the host
 # For Constant{T}, the value lives in the type parameter, so we re-wrap the
 # type-converted value in a new Constant rather than touching a field.
 @inline replace_T(t, ::Constant{n}) where {n} = Constant(replace_T(t, n))

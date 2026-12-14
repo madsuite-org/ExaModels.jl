@@ -1,34 +1,47 @@
 # Convert array to the appropriate device using Adapt.jl.
 convert_array(v, ::Nothing) = v
 convert_array(v, backend) = adapt(backend, v)
+# The same, for data of a core whose number type is `T`. A backend without
+# Float64 (Metal) rewrites Float64 data to `T`; every other backend ignores `T`.
+convert_array(v, backend, ::Type) = convert_array(v, backend)
+convert_array(v, ::Nothing, ::Type) = v
+
+# Whether a generator's values for a core of type `T` must be computed on the
+# host: a device without Float64 cannot convert a Float64 value to a type other
+# than Float32 (for a double-word type the conversion is Float64 arithmetic).
+host_generator(backend, ::Type) = false
 
 # Walks a function through Adapt and hands every array it holds to the backend's
 # `convert_array`, which a backend may specialize (Metal rewrites Float64). A
 # backend's `convert_array` is not itself safe on a function: Metal's broadcasts
 # over its argument.
-struct _BackendAdaptor{B}
+struct _BackendAdaptor{B, T}
     backend::B
 end
-Adapt.adapt_storage(to::_BackendAdaptor, x::AbstractArray) = convert_array(x, to.backend)
+_BackendAdaptor(backend::B, ::Type{T}) where {B, T} = _BackendAdaptor{B, T}(backend)
+Adapt.adapt_storage(to::_BackendAdaptor{B, T}, x::AbstractArray) where {B, T} = convert_array(x, to.backend, T)
 
 # The function of a generator that runs on `backend`, with the arrays it captures
 # moved there.
-convert_function(f, ::Nothing) = f
-convert_function(f, backend) = adapt(_BackendAdaptor(backend), f)
+convert_function(f, ::Nothing, ::Type) = f
+convert_function(f, backend, ::Type{T}) where {T} = adapt(_BackendAdaptor(backend, T), f)
 
-# Recursively replace Float64 with Float32 in scalars, containers, and the
-# fields of arbitrary structs. Used by backend extensions (Metal, oneAPI) that
-# either reject Float64 outright or perform poorly on it. Type-stable via
-# multiple dispatch on leaf types and Val(fieldcount(T)) on the generic struct
-# path.
-replace_float_64_by_32(x::Float64) = Float32(x)
-replace_float_64_by_32(x::Tuple) = map(replace_float_64_by_32, x)
-replace_float_64_by_32(x::NamedTuple) = map(replace_float_64_by_32, x)
-replace_float_64_by_32(x::AbstractArray{Float64}) = Float32.(x)
-replace_float_64_by_32(x::AbstractArray{T}) where {T} =
-    _contains_float64(T) ? replace_float_64_by_32.(x) : x
-@inline replace_float_64_by_32(x::T) where {T} =
-    _contains_float64(T) ? _rebuild_float_32(x, Val(fieldcount(T))) : x
+# Recursively replace Float64 with another floating-point type `S` in scalars,
+# containers, and the fields of arbitrary structs. Used by backend extensions
+# (Metal, oneAPI) that either reject Float64 outright or perform poorly on it:
+# `S` is the core's number type there (Float32, or a double-word type).
+# Type-stable via multiple dispatch on leaf types and Val(fieldcount(T)) on the
+# generic struct path.
+replace_float64(x::Float64, ::Type{S}) where {S} = S(x)
+replace_float64(x::Tuple, ::Type{S}) where {S} = map(y -> replace_float64(y, S), x)
+replace_float64(x::NamedTuple, ::Type{S}) where {S} = map(y -> replace_float64(y, S), x)
+replace_float64(x::AbstractArray{Float64}, ::Type{S}) where {S} = S.(x)
+replace_float64(x::AbstractArray{T}, ::Type{S}) where {T, S} =
+    _contains_float64(T) ? (y -> replace_float64(y, S)).(x) : x
+@inline replace_float64(x::T, ::Type{S}) where {T, S} =
+    _contains_float64(T) ? _rebuild_float(x, S, Val(fieldcount(T))) : x
+
+replace_float_64_by_32(x) = replace_float64(x, Float32)
 
 # Whether a Float64 can occur anywhere inside a value of type `T`. Values of
 # Float64-free types are returned as they are: there is nothing to rewrite, and
@@ -47,17 +60,17 @@ function _contains_float64(::Type{T}) where {T}
     isprimitivetype(T) && return false
     return any(_contains_float64, fieldtypes(T))
 end
-@inline _rebuild_float_32(x, ::Val{0}) = x
-@inline function _rebuild_float_32(x::T, ::Val{N}) where {T, N}
+@inline _rebuild_float(x, ::Type, ::Val{0}) = x
+@inline function _rebuild_float(x::T, ::Type{S}, ::Val{N}) where {T, S, N}
     # Rebuild via the type's unparameterized constructor (T.name.wrapper), so a
-    # parametric struct with Float64 fields reconstructs with Float32 ones.
-    # Try the explicit Float32 parameterization first, then constructor
-    # inference; structs whose constructors accept neither (e.g. concretely
-    # Float64-typed fields) are returned unchanged.
+    # parametric struct with Float64 fields reconstructs with fields of type S.
+    # Try the explicit S parameterization first, then constructor inference;
+    # structs whose constructors accept neither (e.g. concretely Float64-typed
+    # fields) are returned unchanged.
     W = T.name.wrapper
-    vals = ntuple(i -> replace_float_64_by_32(getfield(x, i)), Val(N))
+    vals = ntuple(i -> replace_float64(getfield(x, i), S), Val(N))
     try
-        return W{Float32}(vals...)
+        return W{S}(vals...)
     catch
         try
             return W(vals...)

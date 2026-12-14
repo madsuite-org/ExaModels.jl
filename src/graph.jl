@@ -1,6 +1,14 @@
 # The data/parameter source of structure passes (sparsity probes): every read is NaN.
-struct NaNSource{T} end
-Base.getindex(::NaNSource{T}, i) where {T} = T(NaN)
+# The NaN is built on the host (`NaNSource{T}()`), so that the probes, which may run in
+# a kernel, never construct a `T` from a Float64 there.
+struct NaNSource{T}
+    nan::T
+end
+NaNSource{T}() where {T} = NaNSource{T}(T(NaN))
+Base.getindex(s::NaNSource, i) = s.nan
+# the NaN a probe leaf answers: the source's own, or a `T(NaN)` for any other source
+@inline _probe_nan(s::NaNSource) = s.nan
+@inline _probe_nan(s) = eltype(s)(NaN)
 Base.eltype(::NaNSource{T}) where {T} = T
 Base.eltype(::Type{NaNSource{T}}) where {T} = T
 
@@ -340,13 +348,13 @@ struct Identity end
 @inline (v::DataSource)(i, x, θ) = i
 @inline (v::DataIndexed{I, n})(i, x, θ) where {I, n} = @inbounds getfield(getfield(v, :inner)(i, x, θ), n)
 
-@inline (v::DataIndexed)(i::Identity, x, θ) = eltype(θ)(NaN)
-@inline (v::DataSource)(i::Identity, x, θ) = eltype(θ)(NaN)
+@inline (v::DataIndexed)(i::Identity, x, θ) = _probe_nan(θ)
+@inline (v::DataSource)(i::Identity, x, θ) = _probe_nan(θ)
 
 # An argument scalar is unknown at build time in exactly the sense a data field
 # is, and answers the sparsity probe identically.
-@inline (v::ArgLeaf)(i, x, θ) = eltype(θ)(NaN)
-@inline (v::ArgLeaf)(i::Identity, x, θ) = eltype(θ)(NaN)
+@inline (v::ArgLeaf)(i, x, θ) = _probe_nan(θ)
+@inline (v::ArgLeaf)(i::Identity, x, θ) = _probe_nan(θ)
 
 """
     AdjointNode1{F, T, I} <: AbstractAdjointNode

@@ -65,9 +65,9 @@ end
 # index here would yield NaN (or a plain Int colliding with Var indices) and
 # conflate distinct slots.
 @inline (v::SubexprNode{I})(i::Identity, x::AdjointNodeSource, θ) where {I <: AbstractNode} =
-    AdjointNodeSubexpr(v, eltype(θ)(NaN))
+    AdjointNodeSubexpr(v, _probe_nan(θ))
 @inline (v::SubexprNode{I})(i::Identity, x::AdjointNodeSource, θ) where {I} =
-    AdjointNodeSubexpr(v, eltype(θ)(NaN))
+    AdjointNodeSubexpr(v, _probe_nan(θ))
 
 """
     SecondAdjointNodeSubexpr{I, T} <: AbstractSecondAdjointNode
@@ -91,9 +91,9 @@ end
     @inbounds SecondAdjointNodeSubexpr(v.i, θ[v.i])
 # Identity probe: keep the node for identity-based pair deduplication.
 @inline (v::SubexprNode{I})(i::Identity, x::SecondAdjointNodeSource, θ) where {I <: AbstractNode} =
-    SecondAdjointNodeSubexpr(v, eltype(θ)(NaN))
+    SecondAdjointNodeSubexpr(v, _probe_nan(θ))
 @inline (v::SubexprNode{I})(i::Identity, x::SecondAdjointNodeSource, θ) where {I} =
-    SecondAdjointNodeSubexpr(v, eltype(θ)(NaN))
+    SecondAdjointNodeSubexpr(v, _probe_nan(θ))
 
 """
     GradTarget{Y, A}

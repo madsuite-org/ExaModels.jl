@@ -9,8 +9,18 @@ ExaModels.convert_array(v::Metal.MtlArray, ::Metal.MetalBackend) = v
 # A recipe's iterator is an argument placeholder until the core is
 # instantiated; `instantiate` converts the computed iterator then.
 ExaModels.convert_array(v::ExaModels.AbstractArgNode, ::Metal.MetalBackend) = v
+# Metal has no Float64. Data of a core are stored in the core's number type:
+# Float64 values in them become that type. Without a core, Float64 becomes Float32.
 ExaModels.convert_array(v, ::Metal.MetalBackend) =
     Metal.MtlArray(ExaModels.replace_float_64_by_32.(v))
+ExaModels.convert_array(v, ::Metal.MetalBackend, ::Type{T}) where {T <: AbstractFloat} =
+    Metal.MtlArray((x -> ExaModels.replace_float64(x, T)).(v))
+ExaModels.convert_array(v::Metal.MtlArray, ::Metal.MetalBackend, ::Type{T}) where {T <: AbstractFloat} = v
+ExaModels.convert_array(v::ExaModels.AbstractArgNode, ::Metal.MetalBackend, ::Type{T}) where {T <: AbstractFloat} = v
+
+# Converting a generator's Float64 values to anything but Float32 takes Float64
+# arithmetic, which Metal does not have: those values are computed on the host.
+ExaModels.host_generator(::Metal.MetalBackend, ::Type{T}) where {T} = T !== Float32
 
 ExaModels.default_T(::Metal.MetalBackend) = Float32
 
