@@ -55,8 +55,8 @@ const _UNIVARIATES = [
     (:floor, x -> zero(x), x -> zero(x)),
     (:ceil, x -> zero(x), x -> zero(x)),
     # Manual entries (domain guards)
-    (:atanh, x -> abs(x) > one(x) ? zero(x) / zero(x) : inv(1 - x^2), x -> abs(x) > one(x) ? zero(x) / zero(x) : (-abs2(inv(1 - x^2))) * (-2x)),
-    (:acoth, x -> abs(x) < one(x) ? zero(x) / zero(x) : inv(1 - x^2), x -> abs(x) < one(x) ? zero(x) / zero(x) : (-abs2(inv(1 - x^2))) * (-2x)),
+    (:atanh, x -> abs(x) > one(x) ? _kernel_nan(x) : inv(1 - x^2), x -> abs(x) > one(x) ? _kernel_nan(x) : (-abs2(inv(1 - x^2))) * (-2x)),
+    (:acoth, x -> abs(x) < one(x) ? _kernel_nan(x) : inv(1 - x^2), x -> abs(x) < one(x) ? _kernel_nan(x) : (-abs2(inv(1 - x^2))) * (-2x)),
 ]
 
 # Functions whose real domain is restricted: `_in_domain` is false where Base throws
@@ -75,7 +75,11 @@ const _UNIVARIATES = [
 
 const _RESTRICTED_UNIVARIATES = (:sqrt, :log, :log2, :log10, :log1p, :asin, :acos, :acosh, :atanh, :acoth)
 
-@inline _nan_like(x) = oftype(float(x), NaN)
+# NaN of the type of `x` inside a kernel: the usual constant for the hardware floats,
+# and 0/0 for any other type, which may not be constructible from a Float64 on a device
+@inline _kernel_nan(x::Union{Float16, Float32, Float64}) = oftype(x, NaN)
+@inline _kernel_nan(x) = zero(x) / zero(x)
+@inline _nan_like(x) = _kernel_nan(float(x))
 @inline _nan_like(x1, x2) = _nan_like(x1 + x2)
 
 struct _NaNOutside{F, G}
