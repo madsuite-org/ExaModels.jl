@@ -39,6 +39,55 @@ _intprod(n::ExaModels.Node2) = _intprod(n.inner1) || _intprod(n.inner2)
 _intprod(n::ExaModels.Node1) = _intprod(n.inner)
 _intprod(::Any) = false
 
+# A host backend that behaves like Metal for number types: no Float64, so a core
+# requested in Float64 stores `float64_emulation(Float32)` (Float32x2 here, since
+# MultiFloats is loaded) and every core's Float64 data become the core's type.
+struct _NoF64Backend end
+ExaModels.convert_array(v, ::_NoF64Backend) = ExaModels.replace_float_64_by_32.(v)
+ExaModels.convert_array(v, ::_NoF64Backend, ::Type{T}) where {T <: AbstractFloat} =
+    (x -> ExaModels.replace_float64(x, T)).(v)
+ExaModels.target_type(::_NoF64Backend, ::Type{Float64}) = ExaModels.float64_emulation(Float32)
+ExaModels.default_T(::_NoF64Backend) = Float32
+
+# Float64 data in every form: start values, bounds as scalars, vectors and a
+# generator, parameters, iterator data, constants, merged families, an oracle.
+function _no_f64_model(T)
+    c = ExaModels.ExaCore(T; backend = _NoF64Backend())
+    data = [(i, 0.5 * i, i / 3) for i in 1:5]
+    c, x = ExaModels.add_var(c, 5; start = [0.1, 0.2, 0.3, 0.4, 0.5], lvar = -1.0, uvar = (2.0 * i for i in 1:5))
+    c, p = ExaModels.add_par(c, [1.0, 2.0, 3.0, 4.0, 5.0])
+    c, _ = ExaModels.add_obj(c, 1.5 * x[d[1]]^2 * p[d[1]] + d[2] for d in data)
+    c, _ = ExaModels.add_con(c, x[d[1]] * d[2] + d[3] for d in data; lcon = 0.5, ucon = [1.0, 2.0, 3.0, 4.0, 5.0])
+    c, _ = ExaModels.add_con(c, x[d[1]] * d[3] + 2.0 for d in data)   # joins the family above
+    oracle = ExaModels.VectorNonlinearOracle(
+        nvar = 5, ncon = 1, nnzj = 2, nnzh = 0, jac_rows = [1, 1], jac_cols = [3, 4],
+        lcon = [0.0], ucon = [0.0], adapt = Val(true),
+        f! = (cv, xv) -> (cv[1] = xv[3] - xv[4]; nothing),
+        jac! = (vv, xv) -> (vv[1] = 1.0; vv[2] = -1.0; nothing),
+    )
+    c = ExaModels.constraint(c, oracle)
+    return ExaModels.ExaModel(c)
+end
+
+# The floating-point types stored anywhere in `x`: scalars, array eltypes, fields.
+function _float_types(x, acc = Set{Any}(), seen = IdDict{Any, Nothing}())
+    (x isa Type || x isa Module) && return acc
+    x isa AbstractFloat && return push!(acc, typeof(x))
+    if !isbitstype(typeof(x))
+        haskey(seen, x) && return acc
+        seen[x] = nothing
+    end
+    if x isa AbstractArray
+        E = eltype(x)
+        E <: AbstractFloat && E !== Union{} ? push!(acc, E) : foreach(y -> _float_types(y, acc, seen), x)
+    else
+        for i in 1:fieldcount(typeof(x))
+            isdefined(x, i) && _float_types(getfield(x, i), acc, seen)
+        end
+    end
+    return acc
+end
+
 function _bounds_core(backend = nothing)
     c = ExaModels.ExaCore(; backend)
     # x1 lower-bounded, x2 upper-bounded, x3 free, x4 fixed
@@ -188,8 +237,28 @@ function runtests()
             @test Float32(1 + 2.0^-30) - 1 == 0
             b = ExaModels.replace_float64(_RFTestBus{Float64}(1, 1.1, 0.9, :b1), F)
             @test b isa _RFTestBus{F} && b.vmax === F(1.1) && b.name === :b1
-            # ExaModelsMetal stores Float64 data as Float32x2 when this extension is loaded
-            @test Base.get_extension(ExaModels, :ExaModelsMultiFloats) !== nothing
+            # with the extension loaded, Float32x2 stands in for Float64 where Float32 is available
+            @test ExaModels.float64_emulation(Float32) === F
+            @test ExaModels.float64_emulation(Float64) === Float64
+        end
+
+        @testset "Core number type on a backend without Float64" begin
+            F = MultiFloats.Float32x2
+            @test ExaModels.target_type(nothing, Float64) === Float64
+            @test ExaModels.target_type(_NoF64Backend(), Float32) === Float32
+            @test ExaModels.target_type(_NoF64Backend(), Float64) === F
+            # without a core's type, Float64 data become Float32 as before
+            @test eltype(ExaModels.convert_array([1.0, 2.0], _NoF64Backend())) === Float32
+            @test ExaModels.convert_array([1, 2], _NoF64Backend(), Float32) == [1, 2]
+            @testset "$T core stores $S" for (T, S) in ((Float32, Float32), (Float64, F))
+                m = _no_f64_model(T)
+                @test eltype(m.meta.x0) === S
+                # the user's oracle keeps the vectors it was built with; the model's
+                # bounds, start values, iterators, layouts and caches are all `S`
+                @test _float_types(m.meta) == Set([S])
+                types = _float_types(m, Set{Any}(), IdDict{Any, Nothing}(o => nothing for o in getfield(m, :oracles)))
+                @test types == Set([S])
+            end
         end
 
         @testset "replace_float_64_by_32" begin

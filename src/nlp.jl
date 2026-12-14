@@ -323,6 +323,11 @@ abstract type AbstractExaCore{T, VT, B, S} end
 
 Creates an intermediate data object `ExaCore`, which later can be used for creating an `ExaModel`
 
+The core stores its data in `array_eltype`, and Float64 data given to it are
+converted to that type. A backend without Float64 stores a core requested in
+`Float64` in another type: on Metal that is Float32, or MultiFloats'
+`Float32x2` when MultiFloats is loaded. A `Float32` core stays `Float32`.
+
 By default (`concrete = Val(false)`) the core accumulates model blocks in
 type-erased storage, so its type does not change as blocks are added and the
 model can be built — and rebuilt — without recompiling at every step. Pass
@@ -492,7 +497,7 @@ end
         nnzg = 0,
         nnzj = 0,
         nnzh = 0,
-        x0 = convert_array(zeros(default_T(backend), 0), backend),
+        x0 = convert_array(zeros(target_type(backend, default_T(backend)), 0), backend),
         θ = similar(x0, 0),
         lvar = similar(x0),
         uvar = similar(x0),
@@ -555,7 +560,7 @@ end
     ) where {T <: AbstractFloat}
     return _with_args(
         _exa_core_from_x0(
-            convert_array(zeros(T, 0), backend), backend;
+            convert_array(zeros(target_type(backend, T), 0), backend), backend;
             nargs,
             var = _storage(concrete), par = _storage(concrete),
             obj = _storage(concrete), cons = _storage(concrete),
@@ -689,6 +694,8 @@ _user_handle(::ErasedRefs, x::ConstraintAugmentation) =
     kwargs...,
 )
 @inline default_T(backend) = Float64
+# the number type of a core
+@inline _core_T(::ExaCore{T}) where {T} = T
 
 # ── Instantiating a core built against `arg` ─────────────────────────────────
 #
@@ -706,8 +713,8 @@ function instantiate(c::ExaCore{T}, a::Vararg{Any, N}) where {T, N}
         c.backend,
         instantiate(c.var, a...),
         instantiate(c.par, a...),
-        _iters_to_backend(instantiate(c.obj, a...), c.backend),
-        _iters_to_backend(instantiate(c.cons, a...), c.backend),
+        _iters_to_backend(instantiate(c.obj, a...), c.backend, T),
+        _iters_to_backend(instantiate(c.cons, a...), c.backend, T),
         instantiate(c.subexprs, a...),
         instantiate(c.nvar, a...),
         instantiate(c.npar, a...),
@@ -740,19 +747,19 @@ end
 # the core's backend when a block is added; a recipe core's iterators only
 # exist after instantiation, so they are moved here. A merged family keeps its
 # lazy iterator (see merge.jl): device finalization builds its layout.
-@inline _iters_to_backend(blocks, ::Nothing) = blocks
+@inline _iters_to_backend(blocks, ::Nothing, ::Type) = blocks
 # at add time a deferred iterator (`for d in arg.data`) has nothing to move
 # yet: it is moved here, once instantiated (a backend's `convert_array` may
 # broadcast over it, which a placeholder refuses, as Metal's does)
-@inline _add_time_iter(pars, backend) = convert_array(pars, backend)
-@inline _add_time_iter(pars::AbstractArgNode, backend) = pars
-@inline _iters_to_backend(blocks, backend) = map(b -> _iter_to_backend(b, backend), blocks)
-@inline _iter_to_backend(b, backend) = b
-@inline _iter_to_backend(b::Objective, backend) = Objective(b.f, convert_array(b.itr, backend))
-@inline _iter_to_backend(b::Constraint, backend) =
-    Constraint(b.f, convert_array(b.itr, backend), b.offset, b.size, b.tag)
-@inline _iter_to_backend(b::ConstraintAugmentation, backend) =
-    ConstraintAugmentation(b.f, convert_array(b.itr, backend), b.oa, b.dims, b.tag)
+@inline _add_time_iter(pars, backend, ::Type{T}) where {T} = convert_array(pars, backend, T)
+@inline _add_time_iter(pars::AbstractArgNode, backend, ::Type) = pars
+@inline _iters_to_backend(blocks, backend, ::Type{T}) where {T} = map(b -> _iter_to_backend(b, backend, T), blocks)
+@inline _iter_to_backend(b, backend, ::Type) = b
+@inline _iter_to_backend(b::Objective, backend, ::Type{T}) where {T} = Objective(b.f, convert_array(b.itr, backend, T))
+@inline _iter_to_backend(b::Constraint, backend, ::Type{T}) where {T} =
+    Constraint(b.f, convert_array(b.itr, backend, T), b.offset, b.size, b.tag)
+@inline _iter_to_backend(b::ConstraintAugmentation, backend, ::Type{T}) where {T} =
+    ConstraintAugmentation(b.f, convert_array(b.itr, backend, T), b.oa, b.dims, b.tag)
 
 instantiate(v::Variable, a::Vararg{Any, N}) where {N} =
     Variable(
@@ -1298,7 +1305,7 @@ function append!(backend, a, b::Base.Generator, lb)
         b = _adapt_gen(b)
         la = length(a)
         resize!(a, la + lb)
-        map!(convert_function(b.f, backend), view(a, (la + 1):(la + lb)), convert_array(b.iter, backend))
+        map!(convert_function(b.f, backend, eltype(a)), view(a, (la + 1):(la + lb)), convert_array(b.iter, backend, eltype(a)))
     end
     return a
 end
@@ -1307,7 +1314,7 @@ function append!(backend, a, b::Base.Generator{UnitRange{I}}, lb) where {I}
     if lb != 0
         la = length(a)
         resize!(a, la + lb)
-        map!(convert_function(b.f, backend), view(a, (la + 1):(la + lb)), b.iter)
+        map!(convert_function(b.f, backend, eltype(a)), view(a, (la + 1):(la + lb)), b.iter)
     end
     return a
 end
@@ -1316,7 +1323,7 @@ function append!(backend, a, b::AbstractArray, lb)
     if lb != 0
         la = length(a)
         resize!(a, la + lb)
-        map!(identity, view(a, (la + 1):(la + lb)), convert_array(b, backend))
+        map!(identity, view(a, (la + 1):(la + lb)), convert_array(b, backend, eltype(a)))
     end
     return a
 end
@@ -1794,7 +1801,7 @@ _add_obj(c, f, pars, name = nothing) = _add_obj_body(c, f, pars, name)
 @inline function _add_obj_body(c, f, pars, name)
     nitr = length(pars)
     nobj = c.nobj + nitr
-    obj = Objective(f, _add_time_iter(pars, c.backend))
+    obj = Objective(f, _add_time_iter(pars, c.backend, _core_T(c)))
     # merged into a family, the per-row gradient/Hessian nnz steps come back from
     # the merge (the merged tree's footprint is its own); otherwise stored plain
     m = _merge_obj(c, f, pars)
@@ -1949,7 +1956,7 @@ _add_con(c, f, pars, dims, start, lcon, ucon, name, tag) =
     lcon = _append_slot(c.backend, c.lcon, lcon, nitr)
     ucon = _append_slot(c.backend, c.ucon, ucon, nitr)
 
-    con = Constraint(f, _add_time_iter(pars, c.backend), o, dims, tag)
+    con = Constraint(f, _add_time_iter(pars, c.backend, _core_T(c)), o, dims, tag)
 
     # merged into a family, the per-row nnz steps come back from the merge;
     # statically non-mergeable (`m === nothing`), the block is stored plain
@@ -2081,7 +2088,7 @@ _add_con!(c, f, pars, dims, tag) = _add_aug_body(c, f, pars, dims, tag)
     oa = c.nconaug
     nitr = length(pars)
     nconaug = c.nconaug + nitr
-    con = ConstraintAugmentation(f, _add_time_iter(pars, c.backend), oa, dims, tag)
+    con = ConstraintAugmentation(f, _add_time_iter(pars, c.backend, _core_T(c)), oa, dims, tag)
 
     # augmentations stay plain on every backend: on device their accumulation
     # goes through the extension's collision-handling pipeline, and merging
@@ -2196,7 +2203,7 @@ end
 
     o = c.npar
     f = _stage_simdfunction(T, gen)
-    stage = SubexprStage(f, convert_array(collect(gen.iter), c.backend), o)
+    stage = SubexprStage(f, convert_array(collect(gen.iter), c.backend, T), o)
     θ = append!(c.backend, c.θ, zero(T), n)
     ex = BufferedExpression(ns, n, o, gen.f, tag)
     return (

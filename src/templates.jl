@@ -1,25 +1,39 @@
 # Convert array to the appropriate device using Adapt.jl.
 convert_array(v, ::Nothing) = v
 convert_array(v, backend) = adapt(backend, v)
+# The same, for data of a core whose number type is `T`. A backend without
+# Float64 (Metal) rewrites Float64 data to `T`; every other backend ignores `T`.
+convert_array(v, backend, ::Type) = convert_array(v, backend)
+convert_array(v, ::Nothing, ::Type) = v
+
+# The number type a core requested in `T` stores on `backend`. A backend without
+# Float64 maps Float64 to a type it has (Metal: see `float64_emulation`).
+target_type(backend, ::Type{T}) where {T} = T
+
+# The type that stands in for Float64 where only `T` is available: `T` itself,
+# or MultiFloats' Float32x2 for Float32 when MultiFloats is loaded (its
+# extension adds the method).
+float64_emulation(::Type{T}) where {T} = T
 
 # Walks a function through Adapt and hands every array it holds to the backend's
 # `convert_array`, which a backend may specialize (Metal rewrites Float64). A
 # backend's `convert_array` is not itself safe on a function: Metal's broadcasts
 # over its argument.
-struct _BackendAdaptor{B}
+struct _BackendAdaptor{B, T}
     backend::B
 end
-Adapt.adapt_storage(to::_BackendAdaptor, x::AbstractArray) = convert_array(x, to.backend)
+_BackendAdaptor(backend::B, ::Type{T}) where {B, T} = _BackendAdaptor{B, T}(backend)
+Adapt.adapt_storage(to::_BackendAdaptor{B, T}, x::AbstractArray) where {B, T} = convert_array(x, to.backend, T)
 
 # The function of a generator that runs on `backend`, with the arrays it captures
 # moved there.
-convert_function(f, ::Nothing) = f
-convert_function(f, backend) = adapt(_BackendAdaptor(backend), f)
+convert_function(f, ::Nothing, ::Type) = f
+convert_function(f, backend, ::Type{T}) where {T} = adapt(_BackendAdaptor(backend, T), f)
 
 # Recursively replace Float64 with another floating-point type `S` in scalars,
 # containers, and the fields of arbitrary structs. Used by backend extensions
 # (Metal, oneAPI) that either reject Float64 outright or perform poorly on it:
-# `S` is Float32, or MultiFloats' Float32x2 on Metal when MultiFloats is loaded.
+# `S` is the core's number type there (Float32, or MultiFloats' Float32x2).
 # Type-stable via multiple dispatch on leaf types and Val(fieldcount(T)) on the
 # generic struct path.
 replace_float64(x::Float64, ::Type{S}) where {S} = S(x)

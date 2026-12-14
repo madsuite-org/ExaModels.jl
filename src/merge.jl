@@ -603,11 +603,11 @@ end
 _iter_to_backend(b::Constraint{F, I}, backend) where {F, I <: _MergedItr} = b
 _iter_to_backend(b::Objective{F, I}, backend) where {F, I <: _MergedItr} = b
 
-_materialize_block(backend, b) = b
-_materialize_block(backend, b::Constraint{F, I}) where {F, I <: _MergedItr} =
-    Constraint(b.f, _materialize_mergeditr(backend, getfield(b, :itr)), 0, b.size, b.tag)
-_materialize_block(backend, b::Objective{F, I}) where {F, I <: _MergedItr} =
-    Objective(b.f, _materialize_mergeditr(backend, getfield(b, :itr)))
+_materialize_block(backend, ::Type, b) = b
+_materialize_block(backend, ::Type{V}, b::Constraint{F, I}) where {V, F, I <: _MergedItr} =
+    Constraint(b.f, _materialize_mergeditr(backend, V, getfield(b, :itr)), 0, b.size, b.tag)
+_materialize_block(backend, ::Type{V}, b::Objective{F, I}) where {V, F, I <: _MergedItr} =
+    Objective(b.f, _materialize_mergeditr(backend, V, getfield(b, :itr)))
 # A one-segment family saves no launches on a device, while its merged layout
 # reads every hoisted leaf from memory where the plain kernel has it as a
 # constant (the CI benchmark read CUDA cons/jac/hess 1.1x to 1.25x of main
@@ -616,17 +616,17 @@ _materialize_block(backend, b::Objective{F, I}) where {F, I <: _MergedItr} =
 # compressors, steps and offsets, and its iterator converted as main does.
 # No sparsity probe runs; the compressors address the restored tree's leaf
 # positions, which `_unhoist` keeps. The host keeps the merged form.
-function _materialize_block(backend, b::Constraint{F, I}) where {F, I <: SegmentedItr}
+function _materialize_block(backend, ::Type{V}, b::Constraint{F, I}) where {V, F, I <: SegmentedItr}
     s = getfield(b, :itr)
-    length(s.segs) == 1 || return Constraint(b.f, _materialize_mergeditr(backend, s), 0, b.size, b.tag)
+    length(s.segs) == 1 || return Constraint(b.f, _materialize_mergeditr(backend, V, s), 0, b.size, b.tag)
     seg = @inbounds s.segs[1]
-    return Constraint(_plain_function(b, seg), convert_array(seg.itr, backend), seg.o0, seg.dims, b.tag)
+    return Constraint(_plain_function(b, seg), convert_array(seg.itr, backend, V), seg.o0, seg.dims, b.tag)
 end
-function _materialize_block(backend, b::Objective{F, I}) where {F, I <: SegmentedItr}
+function _materialize_block(backend, ::Type{V}, b::Objective{F, I}) where {V, F, I <: SegmentedItr}
     s = getfield(b, :itr)
-    length(s.segs) == 1 || return Objective(b.f, _materialize_mergeditr(backend, s))
+    length(s.segs) == 1 || return Objective(b.f, _materialize_mergeditr(backend, V, s))
     seg = @inbounds s.segs[1]
-    return Objective(_plain_function(b, seg), convert_array(seg.itr, backend))
+    return Objective(_plain_function(b, seg), convert_array(seg.itr, backend, V))
 end
 @inline _plain_function(b, seg) = SIMDFunction(
     _unhoist(getfield(b, :f).f, seg.iv, seg.fv), seg.comp1, seg.comp2,
@@ -749,9 +749,9 @@ _host_array(s::_DeviceMergedItr) = Adapt.adapt(Array, s)
 
 # the layout's `T` is the Float leaves' eltype AFTER `convert_array`, so a
 # backend without Float64 (Metal) rewrites it along with the arrays
-function _materialize_mergeditr(backend, s::SegmentedItr{K, S, T, D}) where {K, S, T, D}
+function _materialize_mergeditr(backend, ::Type{V}, s::SegmentedItr{K, S, T, D}) where {V, K, S, T, D}
     segs = s.segs
-    cv = v -> convert_array(v, backend)
+    cv = v -> convert_array(v, backend, V)
     # a 2-D generator's iterator is a Matrix; its elements are appended in the
     # same (column-major) order the host's linear getindex uses. A segment's
     # iterator may already be on the device, where `append!` would iterate a
@@ -775,14 +775,14 @@ function _materialize_mergeditr(backend, s::SegmentedItr{K, S, T, D}) where {K, 
         K, S, N1, N2, s.seglen, length(s),
     )
 end
-_materialize_mergeditr(backend, m::MergedRows) = convert_array(m.rows, backend)
+_materialize_mergeditr(backend, ::Type{V}, m::MergedRows) where {V} = convert_array(m.rows, backend, V)
 
 _finalize_merged(c::ExaCore) = _finalize_merged2(c, c.backend)
 @inline _finalize_merged2(c::ExaCore, ::Nothing) = c
 @inline _finalize_merged2(c::ExaCore, backend) = _with_blocks(
     c, c.var, c.par,
-    map(b -> _materialize_block(backend, b), c.obj),
-    map(b -> _materialize_block(backend, b), c.cons),
+    map(b -> _materialize_block(backend, _core_T(c), b), c.obj),
+    map(b -> _materialize_block(backend, _core_T(c), b), c.cons),
     c.refs,
 )
 
