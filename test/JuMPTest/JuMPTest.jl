@@ -23,6 +23,8 @@ import ..solver_tolerance
 # drop its device coverage.
 const HOST_ONLY_TESTS = (
     :test_fixed_variable_e2etest,
+    :test_float32_optimizer_float64_model,
+    :test_float64_model_to_float32,
     :test_generic_e2etest,
     :test_madnlp_status,
     :test_moi_tests,
@@ -248,6 +250,68 @@ function test_generic_e2etest()
     # stored plain on every backend
     @test length(em.cons) == 2
     @test eltype(em.cons[1].itr) <: Tuple{Int, Float32, Int}
+    return
+end
+
+_has_float64(::Type{Float64}) = true
+_has_float64(T::Type{<:Tuple}) = any(_has_float64, fieldtypes(T))
+_has_float64(::Type) = false
+
+# Issue #371: a Float64 JuMP model converted with `T = Float32`.
+function test_float64_model_to_float32()
+    m = JuMP.Model()
+    JuMP.@variable(m, x, start = 1.0)
+    JuMP.@objective(m, Min, (x - 2)^2)
+    em = ExaModels.ExaModel(m; T = Float32)
+    @test em isa ExaModels.ExaModel{Float32}
+    @test em.meta.x0 == Float32[1]
+    m = JuMP.Model()
+    JuMP.@variable(m, -1 <= y[1:2] <= 3, start = 0.5)
+    JuMP.@variable(m, p in JuMP.Parameter(2.0))
+    JuMP.@constraint(m, y[1] + 2y[2] >= 1)
+    JuMP.@constraint(m, y[1]^2 + y[2] <= 4)
+    JuMP.@constraint(m, sin(y[1]) - y[2] + 0.5 == p)
+    JuMP.@objective(m, Min, (y[1] - p)^2 + exp(y[2]) - 3.0)
+    e32 = ExaModels.ExaModel(m; T = Float32)
+    e64 = ExaModels.ExaModel(m)
+    @test e32 isa ExaModels.ExaModel{Float32}
+    for f in (:x0, :lvar, :uvar, :lcon, :ucon)
+        v32, v64 = getfield(e32.meta, f), getfield(e64.meta, f)
+        @test eltype(v32) == Float32
+        @test v32 == Float32.(v64)
+    end
+    @test !any(c -> _has_float64(eltype(c.itr)), e32.cons)
+    @test !any(o -> _has_float64(eltype(o.itr)), e32.objs)
+    z = Float32[0.3, -0.2]
+    @test NLPModels.obj(e32, z) isa Float32
+    @test NLPModels.obj(e32, z) ≈ NLPModels.obj(e64, Float64.(z))
+    @test NLPModels.cons(e32, z) isa Vector{Float32}
+    @test NLPModels.cons(e32, z) ≈ NLPModels.cons(e64, Float64.(z))
+    return
+end
+
+function test_float32_optimizer_float64_model()
+    m = JuMP.Model(
+        () -> ExaModels.Optimizer{Float32}(
+            MadNLP.madnlp;
+            print_level = MadNLP.ERROR,
+            tol = 1e-6,
+        ),
+    )
+    JuMP.@variable(m, 0 <= x <= 1.5, start = 1.0)
+    JuMP.@variable(m, p in JuMP.Parameter(2.0))
+    JuMP.@constraint(m, c, x^2 <= 4.0)
+    JuMP.@objective(m, Min, (x - p)^2)
+    JuMP.optimize!(m)
+    @test JuMP.termination_status(m) == MOI.LOCALLY_SOLVED
+    @test JuMP.value(x) ≈ 1.5 atol = 1e-4
+    @test JuMP.dual(JuMP.UpperBoundRef(x)) ≈ -1 atol = 1e-3
+    @test JuMP.dual(JuMP.LowerBoundRef(x)) ≈ 0 atol = 1e-3
+    @test JuMP.dual(c) ≈ 0 atol = 1e-3
+    @test JuMP.parameter_value(p) == 2.0
+    JuMP.set_parameter_value(p, 1.0)
+    JuMP.optimize!(m)
+    @test JuMP.value(x) ≈ 1.0 atol = 1e-3
     return
 end
 
