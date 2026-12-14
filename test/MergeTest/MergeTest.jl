@@ -339,7 +339,7 @@ function _test_layout_float32_rewrite()
         s = b.itr
         @test s isa ExaModels.SegmentedItr
         rows = [s[i] for i in 1:length(s)]
-        dev = ExaModels._materialize_mergeditr(_F32Backend(), s)
+        dev = ExaModels._materialize_mergeditr(_F32Backend(), Float64, s)
         @test dev isa ExaModels.DeviceSegItr
         @test eltype(dev.d) === Tuple{Int, Float32}                 # the rewrite reached the layout's type
         @test eltype(dev.fv) === Float32 && ExaModels._mrow_T(eltype(dev)) === Float32

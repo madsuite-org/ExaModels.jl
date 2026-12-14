@@ -1,7 +1,7 @@
 module UtilsTest
 
 using Test
-import ExaModels, NLPModelsIpopt
+import ExaModels, NLPModelsIpopt, MultiFloats, DoubleFloats
 import ..NLPTest: _exa_luksan_vlcek_model
 import ..BACKENDS
 
@@ -38,6 +38,62 @@ _intprod(n::ExaModels.Node2{typeof(*), I1, I2}) where {I1 <: Integer, I2 <: Inte
 _intprod(n::ExaModels.Node2) = _intprod(n.inner1) || _intprod(n.inner2)
 _intprod(n::ExaModels.Node1) = _intprod(n.inner)
 _intprod(::Any) = false
+
+# A host backend that behaves like Metal for number types: no Float64. Float64 data of a
+# core become the core's element type; without a core, Float64 becomes Float32.
+struct _NoF64Backend end
+ExaModels.convert_array(v, ::_NoF64Backend) = ExaModels.replace_float_64_by_32.(v)
+ExaModels.convert_array(v, ::_NoF64Backend, ::Type{T}) where {T <: AbstractFloat} =
+    (x -> ExaModels.replace_float64(x, T)).(v)
+ExaModels.default_T(::_NoF64Backend) = Float32
+# Like Metal, it cannot convert a generator's Float64 values to a double-word type on
+# the device: the "device" function refuses, so only host evaluation succeeds.
+ExaModels.host_generator(::_NoF64Backend, ::Type{T}) where {T} = T !== Float32
+ExaModels.convert_function(f, ::_NoF64Backend, ::Type{T}) where {T <: MultiFloats.MultiFloat} =
+    (args...) -> error("Float64 to $T on the device")
+ExaModels.convert_function(f, ::_NoF64Backend, ::Type{T}) where {T <: DoubleFloats.GPUDouble32} =
+    (args...) -> error("Float64 to $T on the device")
+
+# Float64 data in every form: start values, bounds as scalars, vectors and a
+# generator, parameters, iterator data, literals (including a non-integer power),
+# a merged family, an oracle.
+function _no_f64_model(T; backend = _NoF64Backend())
+    c = ExaModels.ExaCore(T; backend)
+    data = [(i, 0.5 * i, i / 3) for i in 1:5]
+    c, x = ExaModels.add_var(c, 5; start = [0.1, 0.2, 0.3, 0.4, 0.5], lvar = -1.0, uvar = (2.0 * i for i in 1:5))
+    c, p = ExaModels.add_par(c, [1.0, 2.0, 3.0, 4.0, 5.0])
+    c, _ = ExaModels.add_obj(c, 1.5 * x[d[1]]^2 * p[d[1]] + d[2] + 0.25 * x[d[1]]^2.5 for d in data)
+    c, _ = ExaModels.add_con(c, x[d[1]] * d[2] + d[3] for d in data; lcon = 0.5, ucon = [1.0, 2.0, 3.0, 4.0, 5.0])
+    c, _ = ExaModels.add_con(c, x[d[1]] * d[3] + 2.0 for d in data)   # joins the family above
+    oracle = ExaModels.VectorNonlinearOracle(
+        nvar = 5, ncon = 1, nnzj = 2, nnzh = 0, jac_rows = [1, 1], jac_cols = [3, 4],
+        lcon = [0.0], ucon = [0.0], adapt = Val(true),
+        f! = (cv, xv) -> (cv[1] = xv[3] - xv[4]; nothing),
+        jac! = (vv, xv) -> (vv[1] = 1; vv[2] = -1; nothing),
+    )
+    c = ExaModels.constraint(c, oracle)
+    return ExaModels.ExaModel(c)
+end
+
+# The floating-point types stored anywhere in `x`: scalars, array eltypes, fields.
+# A double-word value is one leaf of its own type, not its words.
+function _float_types(x, acc = Set{Any}(), seen = IdDict{Any, Nothing}())
+    (x isa Type || x isa Module) && return acc
+    x isa AbstractFloat && return push!(acc, typeof(x))
+    if !isbitstype(typeof(x))
+        haskey(seen, x) && return acc
+        seen[x] = nothing
+    end
+    if x isa AbstractArray
+        E = eltype(x)
+        E <: AbstractFloat && E !== Union{} ? push!(acc, E) : foreach(y -> _float_types(y, acc, seen), x)
+    else
+        for i in 1:fieldcount(typeof(x))
+            isdefined(x, i) && _float_types(getfield(x, i), acc, seen)
+        end
+    end
+    return acc
+end
 
 function _bounds_core(backend = nothing)
     c = ExaModels.ExaCore(; backend)
@@ -185,6 +241,38 @@ function runtests()
             @test eltype(w.meta.x0) === Float64
             o = ExaModels.NLPModels.obj(w, [1.0, 2.0])
             @test o isa Float64 && o == 5.0
+        end
+
+        @testset "Explicit element types on a backend without Float64" begin
+            B = _NoF64Backend()
+            # without a requested double-word type nothing changes: Float64 is stored as Float32
+            @test eltype(ExaModels.ExaCore(Float64; backend = B).x0) === Float32
+            @test eltype(ExaModels.ExaCore(; backend = B).x0) === Float32
+            @test eltype(ExaModels.convert_array([1.0, 2.0], B)) === Float32
+            @test ExaModels.convert_array([1, 2], B, Float32) == [1, 2]
+            # MultiFloats' Float32x2 has a constructor from Float64 (and no conversion to it);
+            # DoubleFloats' GPUDouble32 the opposite until DoubleFloats adds one, so its tests
+            # run once `GPUDouble32(::Float64)` exists
+            G = DoubleFloats.GPUDouble32
+            types = Any[Float32, MultiFloats.Float32x2]
+            hasmethod(G, Tuple{Float64}) ? push!(types, G) : @test_broken hasmethod(G, Tuple{Float64})
+            @testset "$S core" for S in types
+                # NaN as the atanh/acoth guards build it in kernels, without a Float64
+                @test isnan(zero(S) / zero(S))
+                c = ExaModels.ExaCore(S; backend = B)
+                c, _ = ExaModels.add_var(c, 4; start = (isodd(i) ? -1.2 : 1.0 for i in 1:4), lvar = (-2.0 for i in 1:4))
+                @test eltype(c.x0) === S && c.x0 == S.([-1.2, 1.0, -1.2, 1.0])
+                @test c.lvar == fill(S(-2.0), 4)
+                m = _no_f64_model(S)
+                @test eltype(m.meta.x0) === S
+                # the oracle keeps the vectors it was built with; everything else is `S`
+                types_m = _float_types(m, Set{Any}(), IdDict{Any, Nothing}(o => nothing for o in getfield(m, :oracles)))
+                @test types_m == Set([S])
+                m64 = _no_f64_model(Float64; backend = nothing)
+                x = [0.3, 0.7, 1.1, 0.9, 0.5]
+                @test isapprox(Float64(BigFloat(ExaModels.NLPModels.obj(m, S.(x)))), ExaModels.NLPModels.obj(m64, x);
+                               rtol = S === Float32 ? 1.0e-5 : 1.0e-13)
+            end
         end
 
         @testset "replace_float_64_by_32" begin
