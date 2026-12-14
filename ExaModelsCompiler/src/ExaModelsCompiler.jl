@@ -340,6 +340,10 @@ on any AMD GPU: on first use the library compiles them for the GPU it finds, thr
 ROCm's code-object manager (comgr), and caches the result on disk (see `MiniAOT` in
 `src/miniaot_amdgpu.jl`). At run time the library needs only ROCm.
 
+`device = :oneapi` (with oneAPI and GPUCompiler loaded) adds them for Intel GPUs, with
+`P_device` returning 3. The kernels are SPIR-V, compiled by the Level Zero driver on
+first use; at run time the library needs only Level Zero and Intel's GPU driver.
+
 ## Several models in one library
 
 Give `:name => core` pairs instead of a single core to put more than one model
@@ -2413,6 +2417,7 @@ function _device_source end
 const _DEVICES = (
     cuda = "`using CUDACore, GPUCompiler` (or `using CUDA`)",
     amdgpu = "`using AMDGPU, GPUCompiler`",
+    oneapi = "`using oneAPI, GPUCompiler`",
 )
 
 function _check_device(device::Symbol)

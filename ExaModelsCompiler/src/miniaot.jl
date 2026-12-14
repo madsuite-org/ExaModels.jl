@@ -18,7 +18,8 @@ struct DriverError <: Exception
 end
 @inline check(r::Cint, call::Symbol) = (r == 0 || throw(DriverError(call, r)); nothing)
 
-# init(), synchronize(), _alloc, _free, _htod, _dtoh, _dtod, _memset0, _launch, and
+# init(), synchronize(), _alloc, _free, _htod, _dtoh, _dtod, _memset0,
+# _launch(f, blocks, threads, params, sizes), and
 # _function(image, entry), which loads a kernel's image and returns its function handle
 include("miniaot_driver.jl")
 
@@ -96,11 +97,13 @@ Launch `k` over `n` threads, 256 per block, on the default stream.
 function launch(k::Kernel, n::Int, args::Vararg{Any, N}) where {N}
     n <= 0 && return nothing
     f = getfunction(k)
-    refs = map(Ref, _nonghost(args))
+    a = _nonghost(args)
+    refs = map(Ref, a)
     state = zeros(UInt8, max(k.state_bytes, 1))
     GC.@preserve refs state begin
         params = Ptr{Cvoid}[pointer(state), map(r -> Base.unsafe_convert(Ptr{Cvoid}, r), refs)...]
-        GC.@preserve params _launch(f, cld(n, 256), 256, params)
+        sizes = Csize_t[k.state_bytes, map(x -> sizeof(typeof(x)), a)...]   # for drivers that take sizes
+        GC.@preserve params _launch(f, cld(n, 256), 256, params, sizes)
     end
     return nothing
 end

@@ -15,10 +15,12 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
 CUDACore = "bd0ed864-bdfe-4181-a5ed-ce625a5fdea2"
 GPUCompiler = "61eb1bfa-7361-4325-ad38-22787b887f55"
+oneAPI = "8f75cd03-7ff8-4ecb-9b8f-daf728133b1b"
 
 [extensions]
 ExaModelsCompilerAMDGPUExt = ["AMDGPU", "GPUCompiler"]
 ExaModelsCompilerCUDAExt = ["CUDACore", "GPUCompiler"]
+ExaModelsCompilerOneAPIExt = ["oneAPI", "GPUCompiler"]
 
 [sources]
 ExaModels = {path = ".."}
@@ -29,4 +31,5 @@ CUDACore = "6"
 GPUCompiler = "2"
 ExaModels = "0.15"
 JuliaC = "0.3"
+oneAPI = "2"
 julia = "1.13"

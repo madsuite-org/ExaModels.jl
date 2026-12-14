@@ -7,8 +7,8 @@ run time. It can be used from Julia through
 [CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl), from Python through
 `cnlplib`, and from C or any language that can call C.
 
-A library compiled with `device = :cuda` (or `device = :amdgpu`) also evaluates the model
-on an NVIDIA (or AMD) GPU, on device pointers. The same file serves both: the CPU entry
+A library compiled with `device = :cuda` (or `:amdgpu`, `:oneapi`) also evaluates the model
+on an NVIDIA (or AMD, Intel) GPU, on device pointers. The same file serves both: the CPU entry
 points are always present.
 
 ExaModelsCompiler is registered; CNLPLib is installed from its repository:
@@ -125,7 +125,7 @@ compile_library("rosen", rosenbrock(), 10; device = :cuda, bundle = true)
 ```
 
 The library then exports, in addition to the CPU entry points, `P_device(id)` (1 for
-CUDA, 2 for ROCm/HIP; -1 for an invalid instance) and `P_obj_d`, `P_grad_d`, `P_cons_d`, `P_jac_d`, `P_hess_d`, which take device
+CUDA, 2 for ROCm/HIP, 3 for oneAPI/Level Zero; -1 for an invalid instance) and `P_obj_d`, `P_grad_d`, `P_cons_d`, `P_jac_d`, `P_hess_d`, which take device
 pointers (except the objective's output, one host `double`). The kernels are compiled to
 PTX at build time and take the problem size as an argument, so one library serves every
 instance size. At run time the library needs only the NVIDIA driver (`libcuda`); it uses
@@ -154,6 +154,15 @@ Later processes load the cached code objects. At run time the library needs only
 `/opt/rocm/lib`). Building needs an AMD GPU and ROCm on the build machine; each kernel is
 compiled for that GPU once, at build time, so a kernel ROCm cannot compile fails the
 build.
+
+With oneAPI and GPUCompiler loaded at build time, `device = :oneapi` adds the device tier
+for Intel GPUs (`P_device` returns 3). The kernels are stored as SPIR-V, which the Level
+Zero driver compiles for the GPU on first use (Intel's driver caches the result on disk).
+At run time the library needs only the Level Zero loader (`libze_loader.so.1`) and
+Intel's GPU driver. It works in a Level Zero context of its own on the first GPU; with
+Intel's driver, device pointers from another context on that GPU (such as oneAPI.jl's)
+are valid in it. On GPUs without native Float64 (Arc), set Intel's emulation variables
+`OverrideDefaultFP64Settings=1` and `IGC_EnableDPEmulation=1`.
 
 From Julia, the same library gives a model whose vectors live on the GPU, for a GPU
 solver:
