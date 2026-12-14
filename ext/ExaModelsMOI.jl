@@ -437,6 +437,10 @@ mutable struct Optimizer{T} <: MOI.AbstractOptimizer
     # rebuilding; any structural change sets `exa_model = nothing`.
     exa_model::Any
     exa_param::Any
+    # The coefficient type of the source data (e.g., `Float64` for a JuMP model
+    # copied into an `Optimizer{Float32}`). Results are returned in this type
+    # where the caller expects it, see `MOI.ObjectiveValue`.
+    source_type::Type
 
     function Optimizer{T}(solver, backend = nothing; kwargs...) where {T}
         return new(
@@ -457,6 +461,7 @@ mutable struct Optimizer{T} <: MOI.AbstractOptimizer
             Bin[],
             nothing,
             nothing,
+            T,
         )
     end
 end
@@ -478,7 +483,22 @@ function MOI.empty!(model::ExaModelsMOI.Optimizer)
     empty!(model.ucon)
     empty!(model.cons)
     empty!(model.objs)
+    model.source_type = eltype(model.lvar)
     _invalidate!(model)
+    return
+end
+
+_source_type(::Union{MOI.ScalarAffineFunction{S},MOI.ScalarQuadraticFunction{S}}) where {S} = S
+
+_source_type(::Union{MOI.GreaterThan{S},MOI.LessThan{S},MOI.EqualTo{S},MOI.Interval{S},MOI.Parameter{S}}) where {S} = S
+
+_source_type(::Any) = nothing
+
+function _note_source_type!(model::Optimizer, x)
+    S = _source_type(x)
+    if S !== nothing
+        model.source_type = S
+    end
     return
 end
 
@@ -545,6 +565,7 @@ function MOI.set(
     },
 }
     empty!(model.objs)
+    _note_source_type!(model, f)
     update_bin!(model.objs, ObjectiveBin{T}(), _convert(T, f))
     _invalidate!(model)
     return
@@ -573,6 +594,7 @@ function MOI.add_constrained_variable(
     model::Optimizer,
     set::MOI.Parameter{<:AbstractFloat},
 )
+    _note_source_type!(model, set)
     push!(model.pstart, set.value)
     _invalidate!(model)
     index = PARAMETER_INDEX_THRESHOLD + length(model.pstart)
@@ -665,6 +687,7 @@ function MOI.add_constraint(
     },
 ) where {T}
     @assert f.value < PARAMETER_INDEX_THRESHOLD
+    _note_source_type!(model, s)
     _update_bound(model, f.value, s)
     _invalidate!(model)
     return MOI.ConstraintIndex{typeof(f),typeof(s)}(f.value)
@@ -738,6 +761,7 @@ function MOI.add_constraint(
     },
 ) where {T}
     row = length(model.lcon) + 1
+    _note_source_type!(model, s)
     update_bin!(model.cons, ConstraintBin{T}(row), _convert(T, f))
     l, u = _bounds(s)
     push!(model.lcon, l)
@@ -951,7 +975,7 @@ MOI.get(model::Optimizer, ::MOI.ResultCount) = model.result !== nothing ? 1 : 0
 
 function MOI.get(model::Optimizer, attr::MOI.ObjectiveValue)
     MOI.check_result_index_bounds(model, attr)
-    return model.result.objective
+    return convert(model.source_type, model.result.objective)
 end
 
 # MOI.SolveTimeSec
