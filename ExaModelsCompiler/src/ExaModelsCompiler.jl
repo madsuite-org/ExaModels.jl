@@ -5,7 +5,7 @@ Compile an [`ExaModels.ExaCore`](@ref) into a shared library implementing
 **cnlp ABI 0.2** — the plain C interface specified by
 [`cnlp.h` in madsuite-org/cnlplib](https://github.com/madsuite-org/cnlplib/blob/main/cnlp.h)
 and consumed by
-[CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl) (and its Python
+[CNLPLib.jl](https://github.com/madsuite-org/cnlplib/tree/main/interfaces/CNLPLib.jl) (and its Python
 twin `cnlplib`).
 
 The core is the compile-time artifact.  It is built once against
@@ -32,7 +32,7 @@ statically, so the example fixes what `N` *is* (an `Int`) while leaving what it
 The C interface is the one implemented by two companion packages, neither of
 which is part of ExaModels:
 
-  - [CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl) — loads the library
+  - [CNLPLib.jl](https://github.com/madsuite-org/cnlplib/tree/main/interfaces/CNLPLib.jl) — loads the library
     as an `NLPModels.AbstractNLPModel`, so any JuliaSmoothOptimizers-compatible
     solver can solve it.
   - [cnlplib](https://github.com/madsuite-org/cnlplib) — the same consumer
@@ -159,7 +159,7 @@ Julia on the consumer's side.
 | consumer | `bundle = false` (default) | `bundle = true` |
 |:---------|:---------------------------|:----------------|
 | Python (`cnlplib`), C | works | works |
-| Julia (`CNLPLib.jl`) | works on Linux; refused elsewhere | works |
+| Julia (`CNLPLib.jl`) | refused | works |
 
 !!! note "Windows"
     `juliac` implements runtime privatization for Linux and macOS only (on
@@ -181,16 +181,12 @@ runtime's* thread-local storage, so a privatized runtime — a distinct one, who
 against the installed Julia instead, or bundling without privatizing, both
 reproduce the abort; measured, not assumed.
 
-The two forms therefore differ only in *when* privatization happens.  A bundle
-carries its privatized runtime with it; an unbundled library gets one at load
-time — on Linux, `CNLPLib.load` detects the standard `libjulia` soname in
-its NEEDED entries and provisions a salted copy of the consumer's *installed*
-runtime (the same transformation JuliaC's bundler applies, replayed in
-scratch).  Python and C callers load either form as-is: there the calling
+A bundle carries its privatized runtime with it, so it loads into Julia;
+`CNLPLib.load` detects the standard `libjulia` soname in an unbundled
+library's NEEDED entries and refuses it with an explanation rather than
+aborting.  Python and C callers load either form as-is: there the calling
 thread is genuinely foreign and the library's own runtime initializes on the
-first call.  On macOS the load-time half is not implemented, so
-`CNLPLib.jl` needs the bundle there; it refuses the unbundled form with an
-explanation rather than aborting.
+first call.
 
 ## Where it goes
 

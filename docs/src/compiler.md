@@ -4,7 +4,7 @@
 model through a plain C interface, the [cnlp ABI](https://cnlplib.madsuite.org).
 The library needs no Julia installation on the consumer's side and no compilation at
 run time. It can be used from Julia through
-[CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl), from Python through
+[CNLPLib.jl](https://github.com/madsuite-org/cnlplib/tree/main/interfaces/CNLPLib.jl), from Python through
 `cnlplib`, and from C or any language that can call C.
 
 A library compiled with `device = :cuda` (or `device = :amdgpu`) also evaluates the model
@@ -16,7 +16,7 @@ ExaModelsCompiler is registered; CNLPLib is installed from its repository:
 ```julia
 using Pkg
 Pkg.add("ExaModelsCompiler")
-Pkg.add(url = "https://github.com/madsuite-org/CNLPLib.jl")
+Pkg.add(url = "https://github.com/madsuite-org/cnlplib", subdir = "interfaces/CNLPLib.jl")
 ```
 
 This page describes ExaModelsCompiler 0.4, whose libraries implement cnlp ABI 0.2 and are
@@ -266,8 +266,8 @@ picks a writer by name.
   bundle's runtime DLLs itself; an unbundled library built there works from C and Python
   only, with Julia's `bin` directory on the DLL search path (`os.add_dll_directory` in
   Python).
-- An unbundled library can be loaded into Julia on Linux only; use `bundle = true`
-  elsewhere.
+- An unbundled library cannot be loaded into Julia (`CNLPLib.load` refuses it); use
+  `bundle = true` for a Julia consumer.
 - Functions that end up in a compiled library (argument functions, writers, readers,
   functions inside the core) must be named functions owned by a package, so that
   `juliac` can resolve them.
