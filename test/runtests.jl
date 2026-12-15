@@ -37,8 +37,12 @@ include("OracleTest/OracleTest.jl")
 include("SubexprTest/SubexprTest.jl")
 include("PrecompileTest/PrecompileTest.jl")
 include("ReductionTest/ReductionTest.jl")
+include("ModeTest/ModeTest.jl")
 
 @testset verbose = true "ExaModels test" begin
+    @info "Running Mode Test"
+    ModeTest.runtests()
+
     @info "Running Argument Test"
     ArgumentTest.runtests()
 
