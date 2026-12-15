@@ -28,6 +28,10 @@
 # no atomic adds into a shared destination. A 256-thread block (MiniAOT.launch's block size)
 # reduces its values in shared memory by a fixed pairing; `_tree!` leaves the sum in sh[1].
 const TREE = 256
+# a Seg whose segments hold this many entries on average or more is summed one block per segment
+const SEGBLK_MIN = 64
+# and this many or more (below SEGBLK_MIN), 32 threads per segment
+const SEGW_MIN = 16
 @inline function _tree!(sh, l)
     s = TREE >> 1
     while s >= 1
@@ -174,6 +178,65 @@ function k_seg(
             end
         end
         @inbounds y[d[s]] += acc
+    end
+    return
+end
+# y[dstu[s]] += Σ A[a[l]] over segment s, one 256-thread block per segment: thread l sums the
+# entries l, l + 256, ... of the segment in order, then the block's tree; for long segments, where
+# one thread per segment (k_seg) leaves the GPU idle and walks the segment serially
+function k_segblk(
+        yp::LP{Float64}, yn::Int, dp::LP{Int}, pp::LP{Int}, ns::Int, ap::LP{Int}, ne::Int, Ap::LP{Float64}, An::Int
+    )
+    s = _bid()
+    l = _lid()
+    sh = _shared_f64()
+    acc = 0.0
+    if s <= ns
+        ptr = _w(pp, ns + 1); a = _w(ap, ne); A = _w(Ap, An)
+        @inbounds k = ptr[s] + l - 1
+        @inbounds while k < ptr[s + 1]
+            acc += A[a[k]]
+            k += TREE
+        end
+    end
+    @inbounds sh[l] = acc
+    _sync()
+    _tree!(sh, l)
+    if l == 1 && s <= ns
+        y = _w(yp, yn); d = _w(dp, ns)
+        @inbounds y[d[s]] += sh[1]
+    end
+    return
+end
+# the same with 32 threads per segment (8 segments per block), for segments of moderate length
+const SEGW = 32
+function k_segw(
+        yp::LP{Float64}, yn::Int, dp::LP{Int}, pp::LP{Int}, ns::Int, ap::LP{Int}, ne::Int, Ap::LP{Float64}, An::Int
+    )
+    l = _lid()
+    sh = _shared_f64()
+    lane = (l - 1) % SEGW + 1
+    s = (_bid() - 1) * (TREE ÷ SEGW) + (l - 1) ÷ SEGW + 1
+    acc = 0.0
+    if s <= ns
+        ptr = _w(pp, ns + 1); a = _w(ap, ne); A = _w(Ap, An)
+        @inbounds k = ptr[s] + lane - 1
+        @inbounds while k < ptr[s + 1]
+            acc += A[a[k]]
+            k += SEGW
+        end
+    end
+    @inbounds sh[l] = acc
+    _sync()
+    o = SEGW >> 1
+    while o >= 1
+        lane <= o && (@inbounds sh[l] += sh[l + o])
+        _sync()
+        o >>= 1
+    end
+    if lane == 1 && s <= ns
+        y = _w(yp, yn); d = _w(dp, ns)
+        @inbounds y[d[s]] += sh[l]
     end
     return
 end
@@ -426,6 +489,8 @@ function _device_source_common(p::AbstractString, probe)
     end
     push!(kernels, ("objsum", k_objsum, (V..., Int, V..., Int)))
     push!(kernels, ("seg", k_seg, (V..., LP{Int}, LP{Int}, Int, LP{Int}, LP{Int}, LP{Float64}, Int, V..., V..., Int)))
+    push!(kernels, ("segblk", k_segblk, (V..., LP{Int}, LP{Int}, Int, LP{Int}, Int, V...)))
+    push!(kernels, ("segw", k_segw, (V..., LP{Int}, LP{Int}, Int, LP{Int}, Int, V...)))
     if buffered
         push!(kernels, ("rank1_gather", k_rank1_gather, (V..., V..., LP{Int})))
         push!(kernels, ("rank1_chunk", k_rank1_chunk, (V..., LP{Int}, LP{Int}, LP{Int}, LP{Int}, Int, LP{Int}, LP{Int}, LP{Int}, Int, LP{Int}, LP{Float64}, Int, LP{Int}, LP{Int}, Int, Int, V...)))
@@ -621,10 +686,20 @@ function _device_source_common(p::AbstractString, probe)
         pr("    end")
     end
     pr("    # y[dstu[s]] += Σ A[a] over segment s of q: one thread per destination, the segment in order")
+    pr("    # (one thread per segment; one block per segment when the average segment is long, a choice")
+    pr("    # made from the program alone, so a given instance always takes the same path)")
     pr("    function _segd_$p(y, yn, q::MiniAOT.Seg, A, An)")
     pr("        q.ns == 0 && return nothing")
-    pr("        MiniAOT.launch(KERNELS_$p.seg, q.ns, y, yn, MiniAOT.devptr(q.dstu), MiniAOT.devptr(q.ptr), q.ns,")
-    pr("                       MiniAOT.devptr(q.a), MiniAOT.devptr(q.b), MiniAOT.devptr(q.c), q.ne, A, An, A, An, 0)")
+    pr("        if q.ne >= $(SEGBLK_MIN) * q.ns")
+    pr("            MiniAOT.launch(KERNELS_$p.segblk, q.ns * $(TREE), y, yn, MiniAOT.devptr(q.dstu), MiniAOT.devptr(q.ptr), q.ns,")
+    pr("                           MiniAOT.devptr(q.a), q.ne, A, An)")
+    pr("        elseif q.ne >= $(SEGW_MIN) * q.ns")
+    pr("            MiniAOT.launch(KERNELS_$p.segw, cld(q.ns, $(TREE ÷ SEGW)) * $(TREE), y, yn, MiniAOT.devptr(q.dstu), MiniAOT.devptr(q.ptr), q.ns,")
+    pr("                           MiniAOT.devptr(q.a), q.ne, A, An)")
+    pr("        else")
+    pr("            MiniAOT.launch(KERNELS_$p.seg, q.ns, y, yn, MiniAOT.devptr(q.dstu), MiniAOT.devptr(q.ptr), q.ns,")
+    pr("                           MiniAOT.devptr(q.a), MiniAOT.devptr(q.b), MiniAOT.devptr(q.c), q.ne, A, An, A, An, 0)")
+    pr("        end")
     pr("    end")
     pr("    _dev_$p(ptr::Ptr{Cdouble}) = reinterpret(Core.LLVMPtr{Float64,1}, ptr)")
     itarg(kind, k, b) = _isrange(b.itr) ? "$(blk(kind, k)).itr" : "(MiniAOT.devptr(g.$(kind)_$k), length(g.$(kind)_$k))"
