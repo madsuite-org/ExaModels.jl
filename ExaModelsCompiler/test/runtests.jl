@@ -1195,7 +1195,7 @@ module ExaModelsCompilerTest
                     @add_con!(c, g, 2 => 1.0e3 * sin(x[i]) for i in 1:n)
                     @add_con(c, x[i] + x[i + 1] for i in 1:(n - 1); lcon = -10.0, ucon = 10.0)
                     @add_con(c, h, x[1] for k in 1:R; lcon = -1.0e9, ucon = 1.0e9)
-                    @add_con!(c, h, k => sin(x[(32 * k + j) % n + 1]) for k in 1:R, j in 1:32)
+                    @add_con!(c, h, k => sin(x[32 * (k - 1) + j]) for k in 1:R, j in 1:32)
                     return c
                 end
                 N = 50_000
