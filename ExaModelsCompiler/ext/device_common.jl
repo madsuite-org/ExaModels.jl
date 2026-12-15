@@ -24,11 +24,55 @@
 @inline _o2(F, el, I) = EM.offset2(F, I)
 @inline _o2(F, el::EM.MergedRow, I) = getfield(el, :o2)
 
-function k_obj(F, it, L::Int, o::LP{Float64}, xp::LP{Float64}, xn::Int, tp::LP{Float64}, tn::Int)
+# Sums in a fixed order, so that a callback gives the same result bit for bit at every call:
+# no atomic adds into a shared destination. A 256-thread block (MiniAOT.launch's block size)
+# reduces its values in shared memory by a fixed pairing; `_tree!` leaves the sum in sh[1].
+const TREE = 256
+@inline function _tree!(sh, l)
+    s = TREE >> 1
+    while s >= 1
+        l <= s && (@inbounds sh[l] += sh[l + s])
+        _sync()
+        s >>= 1
+    end
+    return
+end
+# objective, pass 1: the terms of block b of 256 threads into part[b]
+function k_objpart(F, it, L::Int, pp::LP{Float64}, pn::Int, xp::LP{Float64}, xn::Int, tp::LP{Float64}, tn::Int)
     I = _tid()
+    l = _lid()
+    sh = _shared_f64()
+    v = 0.0
     if I <= L
-        itr = _it(it); x = _w(xp, xn); θ = _w(tp, tn); out = _w(o, 1)
-        @inbounds _atomic_add!(out, 1, F(itr[I], x, θ))
+        itr = _it(it); x = _w(xp, xn); θ = _w(tp, tn)
+        @inbounds v = F(itr[I], x, θ)
+    end
+    @inbounds sh[l] = v
+    _sync()
+    _tree!(sh, l)
+    if l == 1
+        part = _w(pp, pn)
+        @inbounds part[_bid()] = sh[1]
+    end
+    return
+end
+# objective, pass 2 (one block): thread l sums part[l], part[l + 256], ... in order, then the tree; out[k]
+function k_objsum(pp::LP{Float64}, pn::Int, np::Int, op::LP{Float64}, on::Int, k::Int)
+    l = _lid()
+    sh = _shared_f64()
+    part = _w(pp, pn)
+    acc = 0.0
+    i = l
+    @inbounds while i <= np
+        acc += part[i]
+        i += TREE
+    end
+    @inbounds sh[l] = acc
+    _sync()
+    _tree!(sh, l)
+    if l == 1
+        out = _w(op, on)
+        @inbounds out[k] = sh[1]
     end
     return
 end
@@ -53,11 +97,21 @@ function k_hessobj(F, it, L::Int, hp::LP{Float64}, hn::Int, xp::LP{Float64}, xn:
     end
     return
 end
+# a constraint block whose terms map one to one onto rows: one add per row in the launch
 function k_con(F, it, D, L::Int, cp::LP{Float64}, cn::Int, xp::LP{Float64}, xn::Int, tp::LP{Float64}, tn::Int)
     I = _tid()
     if I <= L
         itr = _it(it); x = _w(xp, xn); θ = _w(tp, tn); c = _w(cp, cn)
-        @inbounds _atomic_add!(c, EM.offset0(F, itr, I, D), F(itr[I], x, θ))
+        @inbounds c[EM.offset0(F, itr, I, D)] += F(itr[I], x, θ)
+    end
+    return
+end
+# a block with several terms per row: each term into its own slot; a MiniAOT.Seg by row sums them (k_seg)
+function k_conterm(F, it, L::Int, tbp::LP{Float64}, tbn::Int, xp::LP{Float64}, xn::Int, tp::LP{Float64}, tn::Int)
+    I = _tid()
+    if I <= L
+        itr = _it(it); x = _w(xp, xn); θ = _w(tp, tn); tb = _w(tbp, tbn)
+        @inbounds tb[I] = F(itr[I], x, θ)
     end
     return
 end
@@ -85,14 +139,6 @@ function k_hesscon(
             F(el, EM.SecondAdjointNodeSource(x), θ), EM._comp2(F, el), hv, nothing,
             _o2(F, el, I), 0, y[EM.offset0(F, itr, I, D)], 0.0
         )
-    end
-    return
-end
-function k_scatter(gp::LP{Float64}, gn::Int, bp::LP{Float64}, bn::Int, vp::LP{Int}, pp::LP{Int}, n::Int)
-    I = _tid()
-    if I <= n
-        g = _w(gp, gn); buf = _w(bp, bn); gvar = _w(vp, n); gpos = _w(pp, n)
-        @inbounds _atomic_add!(g, gvar[I], buf[gpos[I]])
     end
     return
 end
@@ -367,19 +413,20 @@ function _device_source_common(p::AbstractString, probe)
     kernels = Tuple{String, Any, Tuple}[]
     for (k, b) in enumerate(objs)
         F = typeof(b.f); IT = _itrtype(b.itr)
-        push!(kernels, ("obj_$k", k_obj, (F, IT, Int, LP{Float64}, V..., V...)))
+        push!(kernels, ("objpart_$k", k_objpart, (F, IT, Int, V..., V..., V...)))
         push!(kernels, ("grad_$k", k_grad, (F, IT, Int, V..., V..., V...)))
         push!(kernels, ("hessobj_$k", k_hessobj, (F, IT, Int, V..., V..., V..., Float64)))
     end
     for (k, b) in enumerate(cons)
         F = typeof(b.f); IT = _itrtype(b.itr); D = typeof(EM._constraint_dims(b))
         push!(kernels, ("con_$k", k_con, (F, IT, D, Int, V..., V..., V...)))
+        push!(kernels, ("conterm_$k", k_conterm, (F, IT, Int, V..., V..., V...)))
         push!(kernels, ("jac_$k", k_jac, (F, IT, D, Int, V..., V..., V...)))
         push!(kernels, ("hesscon_$k", k_hesscon, (F, IT, D, Int, V..., V..., V..., V...)))
     end
-    push!(kernels, ("scatter", k_scatter, (V..., V..., LP{Int}, LP{Int}, Int)))
+    push!(kernels, ("objsum", k_objsum, (V..., Int, V..., Int)))
+    push!(kernels, ("seg", k_seg, (V..., LP{Int}, LP{Int}, Int, LP{Int}, LP{Int}, LP{Float64}, Int, V..., V..., Int)))
     if buffered
-        push!(kernels, ("seg", k_seg, (V..., LP{Int}, LP{Int}, Int, LP{Int}, LP{Int}, LP{Float64}, Int, V..., V..., Int)))
         push!(kernels, ("rank1_gather", k_rank1_gather, (V..., V..., LP{Int})))
         push!(kernels, ("rank1_chunk", k_rank1_chunk, (V..., LP{Int}, LP{Int}, LP{Int}, LP{Int}, Int, LP{Int}, LP{Int}, LP{Int}, Int, LP{Int}, LP{Float64}, Int, LP{Int}, LP{Int}, Int, Int, V...)))
         push!(kernels, ("rank1_sum", k_rank1_sum, (V..., LP{Int}, LP{Int}, LP{Int}, Int, Int, LP{Int}, LP{Int}, Int, V...)))
@@ -421,7 +468,12 @@ function _device_source_common(p::AbstractString, probe)
     pr("    _itrT_$p(B) = eltype(fieldtype(B, :itr))")
     pr("    mutable struct GPU_$(p)_T")
     pr("        theta::MiniAOT.Buffer{Float64}; out::MiniAOT.Buffer{Float64}; gbuf::MiniAOT.Buffer{Float64}")
-    pr("        gvar::MiniAOT.Buffer{Int}; gpos::MiniAOT.Buffer{Int}")
+    # the gradient's per-term slots summed by variable; the objective's per-block partials; the
+    # terms of the constraint blocks with several terms per row, and their sums by row
+    pr("        gseg::MiniAOT.Seg; part::MiniAOT.Buffer{Float64}; tbuf::MiniAOT.Buffer{Float64}")
+    for k in eachindex(cons)
+        pr("        cdirect_$k::Bool; cseg_$k::MiniAOT.Seg")
+    end
     for (kind, k) in arrblocks
         pr("        $(kind)_$k::MiniAOT.Buffer{_itrT_$p(fieldtype(fieldtype(_MT_$p, :$(kind)s), $k))}")
     end
@@ -430,6 +482,8 @@ function _device_source_common(p::AbstractString, probe)
     pr("    # gradient slots of one objective row: a merged row's count is its compressor's range")
     pr("    _ns_$p(f, el) = f.o1step")
     pr("    _ns_$p(f, el::ExaModels.MergedRow) = foldl(max, getfield(el, :comp1).inner; init = 0)")
+    pr("    # the rows of a constraint block's terms, as k_con computes them")
+    pr("    _rows_$p(b) = Int[ExaModels.offset0(b.f, b.itr, i, ExaModels._constraint_dims(b)) for i in 1:length(b.itr)]")
     pr("    function _mkgpu_$p(m)")
     # Gradient scatter plan: which variable each per-term buffer slot belongs to,
     # computed on the host with the same pass the KernelAbstractions backend uses.
@@ -453,9 +507,22 @@ function _device_source_common(p::AbstractString, probe)
         pr("            end")
         pr("        end")
     end
-    pr("        GPU_$(p)_T(MiniAOT.Buffer(Vector{Float64}(m.θ)), MiniAOT.Buffer{Float64}(1), MiniAOT.Buffer{Float64}(nb),")
+    pr("        used = [k for k in eachindex(gs) if first(gs[k]) != 0]")
+    pr("        gseg = MiniAOT.Seg(Int[first(gs[k]) for k in used], Int[last(gs[k]) for k in used])")
+    pr("        np = 0")
+    for (k, b) in enumerate(objs)
+        pr("        np = max(np, cld(length($(blk(:obj, k)).itr), $(TREE)))")
+    end
+    pr("        nt = 0")
+    for (k, b) in enumerate(cons)
+        pr("        rows_$k = _rows_$p($(blk(:con, k))); cdirect_$k = allunique(rows_$k)")
+        pr("        cdirect_$k || (nt = max(nt, length(rows_$k)))")
+        pr("        cseg_$k = cdirect_$k ? MiniAOT.Seg(Int[], Int[]) : MiniAOT.Seg(rows_$k, collect(1:length(rows_$k)))")
+    end
+    pr("        GPU_$(p)_T(MiniAOT.Buffer(Vector{Float64}(m.θ)), MiniAOT.Buffer{Float64}($(max(length(objs), 1))), MiniAOT.Buffer{Float64}(nb),")
     pr(
-        "                  MiniAOT.Buffer(Int[first(q) for q in gs]), MiniAOT.Buffer(Int[last(q) for q in gs])",
+        "                  gseg, MiniAOT.Buffer{Float64}(np), MiniAOT.Buffer{Float64}(nt)",
+        join([", cdirect_$k, cseg_$k" for k in eachindex(cons)]),
         join([", MiniAOT.Buffer(vec(collect($(blk(kind, k)).itr)))" for (kind, k) in arrblocks]), ")"
     )
     pr("    end")
@@ -553,6 +620,12 @@ function _device_source_common(p::AbstractString, probe)
         pr("                       MiniAOT.devptr(bf.r1_scratch), length(bf.r1_scratch))")
         pr("    end")
     end
+    pr("    # y[dstu[s]] += Σ A[a] over segment s of q: one thread per destination, the segment in order")
+    pr("    function _segd_$p(y, yn, q::MiniAOT.Seg, A, An)")
+    pr("        q.ns == 0 && return nothing")
+    pr("        MiniAOT.launch(KERNELS_$p.seg, q.ns, y, yn, MiniAOT.devptr(q.dstu), MiniAOT.devptr(q.ptr), q.ns,")
+    pr("                       MiniAOT.devptr(q.a), MiniAOT.devptr(q.b), MiniAOT.devptr(q.c), q.ne, A, An, A, An, 0)")
+    pr("    end")
     pr("    _dev_$p(ptr::Ptr{Cdouble}) = reinterpret(Core.LLVMPtr{Float64,1}, ptr)")
     itarg(kind, k, b) = _isrange(b.itr) ? "$(blk(kind, k)).itr" : "(MiniAOT.devptr(g.$(kind)_$k), length(g.$(kind)_$k))"
     L(kind, k, b) = _isrange(b.itr) ? "length($(blk(kind, k)).itr)" : "length(g.$(kind)_$k)"
@@ -576,25 +649,39 @@ function _device_source_common(p::AbstractString, probe)
     pr("        return _valid_$p(id) ? Int64($WITNESS) : Int64(-1)")
     pr("    end")
     blkcall(kind, k, b, kern, args) = "            MiniAOT.launch(KERNELS_$p.$(kern)_$k, $(L(kind, k, b)), $(blk(kind, k)).f, $(itarg(kind, k, b)), " *
-        (kind === :con ? "ExaModels._constraint_dims($(blk(:con, k))), " : "") * "$(L(kind, k, b)), $args)\n"
+        (kind === :con && kern != "conterm" ? "ExaModels._constraint_dims($(blk(:con, k))), " : "") * "$(L(kind, k, b)), $args)\n"
     objcalls(kern, args) = join([blkcall(:obj, k, b, kern, args) for (k, b) in enumerate(objs)])
     concalls(kern, args) = join([blkcall(:con, k, b, kern, args) for (k, b) in enumerate(cons)])
+    # the objective: per block, the terms into 256-wide partials, then the partials into out[k] (one
+    # block); the blocks' sums added on the host in block order
+    objsum = "            MiniAOT.zero!(MiniAOT.devptr(g.out), length(g.out))\n" * join(
+        [
+            blkcall(:obj, k, b, "objpart", "MiniAOT.devptr(g.part), length(g.part), $common") *
+                "            $(L(:obj, k, b)) > 0 && MiniAOT.launch(KERNELS_$p.objsum, $(TREE), MiniAOT.devptr(g.part), length(g.part), " *
+                "cld($(L(:obj, k, b)), $(TREE)), MiniAOT.devptr(g.out), length(g.out), $k)\n"
+                for (k, b) in enumerate(objs)
+        ]
+    ) * "            unsafe_store!(out, foldl(+, MiniAOT.download(g.out)))\n"
+    # the constraints: a block with one term per row adds in place; any other evaluates its terms
+    # into tbuf and sums them by row with its Seg
+    consum = "            cd = _dev_$p(ch); MiniAOT.zero!(cd, m.meta.ncon)\n" * join(
+        [
+            "            if g.cdirect_$k\n    " * blkcall(:con, k, b, "con", "cd, m.meta.ncon, $common") *
+                "            else\n    " * blkcall(:con, k, b, "conterm", "MiniAOT.devptr(g.tbuf), length(g.tbuf), $common") *
+                "                _segd_$p(cd, m.meta.ncon, g.cseg_$k, MiniAOT.devptr(g.tbuf), length(g.tbuf))\n" *
+                "            end\n"
+                for (k, b) in enumerate(cons)
+        ]
+    )
     if !buffered
-        callback(
-            "obj_d", "id::Int64, xh::Ptr{Cdouble}, out::Ptr{Cdouble}",
-            "            MiniAOT.zero!(MiniAOT.devptr(g.out), 1)\n" * objcalls("obj", "MiniAOT.devptr(g.out), $common") *
-                "            unsafe_store!(out, MiniAOT.download(g.out)[1])\n"
-        )
+        callback("obj_d", "id::Int64, xh::Ptr{Cdouble}, out::Ptr{Cdouble}", objsum)
         callback(
             "grad_d", "id::Int64, xh::Ptr{Cdouble}, gh::Ptr{Cdouble}",
             "            gd = _dev_$p(gh); MiniAOT.zero!(gd, n); MiniAOT.zero!(MiniAOT.devptr(g.gbuf), length(g.gbuf))\n" *
                 objcalls("grad", "MiniAOT.devptr(g.gbuf), length(g.gbuf), $common") *
-                "            MiniAOT.launch(KERNELS_$p.scatter, length(g.gvar), gd, n, MiniAOT.devptr(g.gbuf), length(g.gbuf), MiniAOT.devptr(g.gvar), MiniAOT.devptr(g.gpos), length(g.gvar))\n"
+                "            _segd_$p(gd, n, g.gseg, MiniAOT.devptr(g.gbuf), length(g.gbuf))\n"
         )
-        callback(
-            "cons_d", "id::Int64, xh::Ptr{Cdouble}, ch::Ptr{Cdouble}",
-            "            cd = _dev_$p(ch); MiniAOT.zero!(cd, m.meta.ncon)\n" * concalls("con", "cd, m.meta.ncon, $common")
-        )
+        callback("cons_d", "id::Int64, xh::Ptr{Cdouble}, ch::Ptr{Cdouble}", consum)
         callback(
             "jac_d", "id::Int64, xh::Ptr{Cdouble}, vh::Ptr{Cdouble}",
             "            jd = _dev_$p(vh); MiniAOT.zero!(jd, m.meta.nnzj)\n" * concalls("jac", "jd, m.meta.nnzj, $common")
@@ -639,11 +726,7 @@ function _device_source_common(p::AbstractString, probe)
         "                _seg_$p($(D("bf.res")), bf.res_prod[i], $(D("bf.stage_ext")), $(D("bf.res")), 1)\n" *
         "            end\n"
     pre = "            bf = _buf_$p(Int(id))\n" * sync
-    callback(
-        "obj_d", "id::Int64, xh::Ptr{Cdouble}, out::Ptr{Cdouble}",
-        pre * "            MiniAOT.zero!(MiniAOT.devptr(g.out), 1)\n" * objcalls("obj", "MiniAOT.devptr(g.out), $common") *
-            "            unsafe_store!(out, MiniAOT.download(g.out)[1])\n"
-    )
+    callback("obj_d", "id::Int64, xh::Ptr{Cdouble}, out::Ptr{Cdouble}", pre * objsum)
     callback(
         "grad_d", "id::Int64, xh::Ptr{Cdouble}, gh::Ptr{Cdouble}",
         pre * stagej *
@@ -655,10 +738,7 @@ function _device_source_common(p::AbstractString, probe)
             "            end\n" *
             "            MiniAOT.copy!(_dev_$p(gh), MiniAOT.devptr(bf.y_ext), n)\n"
     )
-    callback(
-        "cons_d", "id::Int64, xh::Ptr{Cdouble}, ch::Ptr{Cdouble}",
-        pre * "            cd = _dev_$p(ch); MiniAOT.zero!(cd, m.meta.ncon)\n" * concalls("con", "cd, m.meta.ncon, $common")
-    )
+    callback("cons_d", "id::Int64, xh::Ptr{Cdouble}, ch::Ptr{Cdouble}", pre * consum)
     callback(
         "jac_d", "id::Int64, xh::Ptr{Cdouble}, vh::Ptr{Cdouble}",
         pre * stagej * resolve *

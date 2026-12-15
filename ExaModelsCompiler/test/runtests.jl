@@ -1173,6 +1173,45 @@ module ExaModelsCompilerTest
             end
         end
 
+        # The device tier sums in a fixed order: repeated obj / grad / cons calls on the same x
+        # give one result bit for bit, equal to the host callbacks of the same library. The model
+        # has a large objective with x[1] in every term (a long gradient segment), a constraint
+        # row augmented with N terms each (rows summed through a MiniAOT.Seg) and N - 1 rows of
+        # one term (the in-place k_con path). Needs CUDA, as the oracle testset above.
+        if get(ENV, "EXAMODELSCOMPILER_TEST_CUDA", "") == "1"
+            @testset "device = :cuda, deterministic obj, grad and cons" begin
+                @eval Main using CUDACore, GPUCompiler, CUDA
+                il = Base.invokelatest
+                CUDA = il(getglobal, Main, :CUDA)
+                function dbuild(cn = ExaCore(nargs = Val(1)))
+                    c, n = cn
+                    @add_var(c, x, n; start = 1.0)
+                    @add_obj(c, (x[i] - 2.0)^2 + 0.5 * x[1] * x[i] for i in 1:n)
+                    @add_con(c, g, x[1] - x[2] for k in 1:2; lcon = -1.0e9, ucon = 1.0e9)
+                    @add_con!(c, g, 1 => x[i]^2 / i for i in 1:n)
+                    @add_con!(c, g, 2 => 1.0e3 * sin(x[i]) for i in 1:n)
+                    @add_con(c, x[i] + x[i + 1] for i in 1:(n - 1); lcon = -10.0, ucon = 10.0)
+                    return c
+                end
+                N = 50_000
+                r = il(compile_library, joinpath(OUT, "det"), dbuild(), N; device = :cuda, bundle = true)
+                lib = CNLPLib.load(r.libpath)
+                h = il(CNLPLib.CNLPModel, lib, N; prefix = r.prefix)
+                d = il(CNLPLib.CNLPModel, lib, N; prefix = r.prefix, backend = il(getglobal, CUDA, :CUDABackend)())
+                x = 1.0 .+ sin.(1:N)
+                X = il(CUDA.CuArray, x)
+                o = [il(NLPModels.obj, d, X) for _ in 1:10]
+                g = [il(Array, il(NLPModels.grad, d, X)) for _ in 1:10]
+                cv = [il(Array, il(NLPModels.cons, d, X)) for _ in 1:10]
+                @test length(unique(o)) == 1
+                @test length(unique(g)) == 1
+                @test length(unique(cv)) == 1
+                @test o[1] ≈ NLPModels.obj(h, x) rtol = 1.0e-12
+                @test g[1] ≈ NLPModels.grad(h, x) rtol = 1.0e-12
+                @test cv[1] ≈ NLPModels.cons(h, x) rtol = 1.0e-12
+            end
+        end
+
         # The AMD device tier: kernels shipped as bitcode, compiled through comgr on first
         # use into a fresh cache. Needs an AMD GPU and AMDGPU, GPUCompiler in the environment;
         # set EXAMODELSCOMPILER_TEST_AMDGPU=1 to run it. CNLPLib has no AMD backend, so the
