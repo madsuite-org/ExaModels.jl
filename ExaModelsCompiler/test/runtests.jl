@@ -1175,9 +1175,12 @@ module ExaModelsCompilerTest
 
         # The device tier sums in a fixed order: repeated obj / grad / cons calls on the same x
         # give one result bit for bit, equal to the host callbacks of the same library. The model
-        # has a large objective with x[1] in every term (a long gradient segment), a constraint
-        # row augmented with N terms each (rows summed through a MiniAOT.Seg) and N - 1 rows of
-        # one term (the in-place k_con path). Needs CUDA, as the oracle testset above.
+        # reaches every summation path: a large objective (the two-pass tree) with x[1] in every
+        # term (the gradient's Seg, about 2 slots per variable: one thread per segment), two rows
+        # augmented with N terms each (a block per segment), R rows augmented with 32 terms each
+        # (32 threads per segment) and N - 1 rows of one term (the in-place k_con path).
+        # `seg_path` is asserted for each, so a threshold change that moves a case off its path
+        # fails here. Needs CUDA, as the oracle testset above.
         if get(ENV, "EXAMODELSCOMPILER_TEST_CUDA", "") == "1"
             @testset "device = :cuda, deterministic obj, grad and cons" begin
                 @eval Main using CUDACore, GPUCompiler, CUDA
@@ -1191,9 +1194,22 @@ module ExaModelsCompilerTest
                     @add_con!(c, g, 1 => x[i]^2 / i for i in 1:n)
                     @add_con!(c, g, 2 => 1.0e3 * sin(x[i]) for i in 1:n)
                     @add_con(c, x[i] + x[i + 1] for i in 1:(n - 1); lcon = -10.0, ucon = 10.0)
+                    @add_con(c, h, x[1] for k in 1:R; lcon = -1.0e9, ucon = 1.0e9)
+                    @add_con!(c, h, k => sin(x[(32 * k + j) % n + 1]) for k in 1:R, j in 1:32)
                     return c
                 end
                 N = 50_000
+                R = 500
+                # the constraint blocks' row programs, as the library builds them, and their paths
+                ref = ExaModel(dbuild(), N)
+                paths = map(ref.cons) do b
+                    rows = [ExaModels.offset0(b.f, b.itr, i, ExaModels._constraint_dims(b)) for i in 1:length(b.itr)]
+                    allunique(rows) ? :direct : ExaModelsCompiler.seg_path(length(rows), length(unique(rows)))
+                end
+                @test count(==(:direct), paths) == 3
+                @test count(==(:block), paths) == 2
+                @test count(==(:warp), paths) == 1
+                @test ExaModelsCompiler.seg_path(2N, N) == :thread     # the gradient: x[i] and x[1] per term
                 r = il(compile_library, joinpath(OUT, "det"), dbuild(), N; device = :cuda, bundle = true)
                 lib = CNLPLib.load(r.libpath)
                 h = il(CNLPLib.CNLPModel, lib, N; prefix = r.prefix)

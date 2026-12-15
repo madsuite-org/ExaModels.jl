@@ -28,10 +28,9 @@
 # no atomic adds into a shared destination. A 256-thread block (MiniAOT.launch's block size)
 # reduces its values in shared memory by a fixed pairing; `_tree!` leaves the sum in sh[1].
 const TREE = 256
-# a Seg whose segments hold this many entries on average or more is summed one block per segment
-const SEGBLK_MIN = 64
-# and this many or more (below SEGBLK_MIN), 32 threads per segment
-const SEGW_MIN = 16
+# which kernel sums a Seg: ExaModelsCompiler.seg_path, from its average segment length
+const SEGBLK_MIN = ExaModelsCompiler.SEGBLK_MIN
+const SEGW_MIN = ExaModelsCompiler.SEGW_MIN
 @inline function _tree!(sh, l)
     s = TREE >> 1
     while s >= 1

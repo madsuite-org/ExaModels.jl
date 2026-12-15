@@ -2403,6 +2403,19 @@ end
 # callbacks are unchanged: they still evaluate on the CPU in the same library.
 
 """
+    seg_path(ne, ns) -> Symbol
+
+How the device tier sums a segmented program (a `MiniAOT.Seg`) of `ne` entries in `ns`
+segments, each segment in a fixed order: `:block` (a 256-thread block per segment) when the
+segments average `SEGBLK_MIN` entries or more, `:warp` (32 threads per segment) from
+`SEGW_MIN`, else `:thread` (one thread per segment). Decided from the program alone, so an
+instance always takes the same path.
+"""
+const SEGBLK_MIN = 64
+const SEGW_MIN = 16
+seg_path(ne::Integer, ns::Integer) = ne >= SEGBLK_MIN * ns ? :block : ne >= SEGW_MIN * ns ? :warp : :thread
+
+"""
     _device_source(::Val{device}, prefix, probe) -> String
 
 Library source for one model's device tier. Methods live in package extensions.
