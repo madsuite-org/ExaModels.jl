@@ -195,9 +195,10 @@ jobs:
         julia-arch: [aarch64]
         os: [macos-latest]
         backend: ['metal']
-    # GitHub-hosted Apple-silicon runner: Metal.jl is functional on its
-    # paravirtualized GPU.
-    runs-on: ${{ matrix.os }}
+    # Self-hosted Apple-silicon runner: GitHub-hosted macOS arm64 runners are
+    # often not available ("The job was not acquired by Runner of type hosted").
+    # `os` only names the job.
+    runs-on: ['self-hosted', 'macOS', 'gpu', '${{ matrix.backend }}']
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -205,7 +206,7 @@ jobs:
         uses: julia-actions/setup-julia@v3
         with:
           version: ${{ matrix.julia-version }}
-      - uses: julia-actions/cache@v2
+      # No julia-actions/cache: the runner keeps its depot between jobs.
       # The backend packages are added in the same resolution as the package
       # and its test deps, before develop/instantiate: a later Pkg.add that
       # moves an indirect dependency fails on Julia 1.13.2 with "Unknown
@@ -378,7 +379,7 @@ jobs:
         include:
           - runner: '["self-hosted","Linux","shin-compute"]'
             name: linux
-          - runner: '"macos-latest"'
+          - runner: '["self-hosted","macOS"]'
             name: macos
           - runner: '"ubuntu-24.04-arm"'
             name: linux-aarch64
@@ -397,19 +398,19 @@ jobs:
       - uses: julia-actions/setup-julia@v3
         with:
           version: '1'
-      # The linux leg is self-hosted, with a persistent per-runner depot and
-      # its own Python: no cache and no `setup-python` there (the action
-      # assumes the hosted layout). The mac leg runs on a GitHub-hosted
-      # runner, which needs both. The test probes for a Python with numpy and
-      # skips that leg when it finds none.
+      # The linux and mac legs are self-hosted, with a persistent per-runner
+      # depot and their own Python: no cache and no `setup-python` there (the
+      # action assumes the hosted layout and fails on a self-hosted Mac). The
+      # GitHub-hosted legs need both. The test probes for a Python with numpy
+      # and skips that leg when it finds none.
       - uses: julia-actions/cache@v2
-        if: matrix.name != 'linux'
+        if: matrix.name != 'linux' && matrix.name != 'macos'
       - uses: actions/setup-python@v5
-        if: matrix.name != 'linux'
+        if: matrix.name != 'linux' && matrix.name != 'macos'
         with:
           python-version: '3.12'
       - name: Install numpy
-        if: matrix.name != 'linux'
+        if: matrix.name != 'linux' && matrix.name != 'macos'
         run: python -m pip install numpy
       - name: Run ExaModelsCompiler tests
         env:
