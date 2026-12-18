@@ -278,6 +278,17 @@ function ExaModels.obj(
     return _obj_sum(m, x)
 end
 
+# the objective summed into `f` on the device, without the host transfer of `obj`
+function ExaModels.obj!(
+        m::ExaModels.ExaModel{T, VT, E},
+        x::AbstractVector,
+        f::AbstractArray,
+    ) where {T, VT, E <: KAExtension}
+    length(f) == 1 || throw(DimensionMismatch("f has $(length(f)) elements; obj! writes one"))
+    _ska(m) === nothing || _sync_point_ka!(m.ext.backend, m, x)
+    return _obj_sum!(m, x, f)
+end
+
 function ExaModels.cons_nln!(
         m::ExaModels.AbstractExaModel{T, VT, E},
         x::AbstractVector,
