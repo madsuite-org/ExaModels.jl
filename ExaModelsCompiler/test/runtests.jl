@@ -1112,88 +1112,143 @@ module ExaModelsCompilerTest
                 @test res.objective ≈ 0.0 atol = 1.0e-6
                 @test res.solution ≈ fill(2.0, N) atol = 1.0e-5
             end
-        end
 
-        # An oracle's callbacks are Julia functions the library carries. On the host they are
-        # called like any other code; on the device tier there is no kernel form of them, so
-        # the device callbacks copy x to the host and evaluate there.
-        @testset "a model with an oracle compiles, host and device" begin
-            c = ExaCore(Float64; concrete = Val(true))
-            @add_var(c, x, 3; start = [0.5, -0.3, 1.2])
-            @add_obj(c, x[i]^2 for i in 1:3)
-            c = objective(
-                c, ScalarNonlinearOracle(;
-                    nvar = 3, f = RecipeKernels.oracle_f, grad! = RecipeKernels.oracle_grad!,
-                    hess! = RecipeKernels.oracle_hess!, hess_rows = [1, 2, 3], hess_cols = [1, 2, 2],
-                    adapt = Val(true),
+            # An oracle's callbacks are Julia functions the library carries. On the host they are
+            # called like any other code; on the device tier there is no kernel form of them, so
+            # the device callbacks copy x to the host and evaluate there.
+            @testset "a model with an oracle compiles, host and device" begin
+                c = ExaCore(Float64; concrete = Val(true))
+                @add_var(c, x, 3; start = [0.5, -0.3, 1.2])
+                @add_obj(c, x[i]^2 for i in 1:3)
+                c = objective(
+                    c, ScalarNonlinearOracle(;
+                        nvar = 3, f = RecipeKernels.oracle_f, grad! = RecipeKernels.oracle_grad!,
+                        hess! = RecipeKernels.oracle_hess!, hess_rows = [1, 2, 3], hess_cols = [1, 2, 2],
+                        adapt = Val(true),
+                    )
                 )
-            )
-            ref = ExaModel(c)
-            x = [0.3, -0.7, 1.9]; y = Float64[]
-            # The device leg needs a CUDA GPU and CUDACore, GPUCompiler and CUDA in the
-            # environment; set EXAMODELSCOMPILER_TEST_CUDA=1 to run it.
-            cuda = get(ENV, "EXAMODELSCOMPILER_TEST_CUDA", "") == "1"
-            cuda && @eval Main using CUDACore, GPUCompiler, CUDA
-            # loaded just above, so the extension's methods are newer than this function
-            r = Base.invokelatest(compile_library, joinpath(OUT, "orc"), :orc => c; device = cuda ? :cuda : :cpu, INPROC...)
-            lib = CNLPLib.load(r.libpath)
-            h = CNLPLib.CNLPModel(lib; prefix = "orc")
-            @test NLPModels.obj(h, x) ≈ NLPModels.obj(ref, x)
-            @test NLPModels.grad(h, x) ≈ NLPModels.grad(ref, x)
-            @test NLPModels.hess_coord(h, x, y) ≈ NLPModels.hess_coord(ref, x, y)
-            if cuda
-                CUDA = Base.invokelatest(getglobal, Main, :CUDA)
-                il = Base.invokelatest
-                d = il(CNLPLib.CNLPModel, lib; prefix = "orc", device = :cuda)
-                X = il(CUDA.CuArray, x)
-                @test il(NLPModels.obj, d, X) ≈ NLPModels.obj(ref, x)
-                @test il(Array, il(NLPModels.grad, d, X)) ≈ NLPModels.grad(ref, x)
-                @test il(Array, il(NLPModels.hess_coord, d, X, il(CUDA.CuArray, y))) ≈ NLPModels.hess_coord(ref, x, y)
-            end
-        end
-
-        # The AMD device tier: kernels shipped as bitcode, compiled through comgr on first
-        # use into a fresh cache. Needs an AMD GPU and AMDGPU, GPUCompiler in the environment;
-        # set EXAMODELSCOMPILER_TEST_AMDGPU=1 to run it. CNLPLib has no AMD backend, so the
-        # device callbacks are called directly, on ROCArray pointers.
-        if get(ENV, "EXAMODELSCOMPILER_TEST_AMDGPU", "") == "1"
-            @testset "device = :amdgpu, every device callback against the model" begin
-                @eval Main using AMDGPU, GPUCompiler
-                il = Base.invokelatest
-                AMDGPU = Base.invokelatest(getglobal, Main, :AMDGPU)
-                N = 50
-                r = il(compile_library, joinpath(OUT, "amd"), build(), N; device = :amdgpu, INPROC...)
+                ref = ExaModel(c)
+                x = [0.3, -0.7, 1.9]; y = Float64[]
+                # The device leg needs a CUDA GPU and CUDACore, GPUCompiler and CUDA in the
+                # environment; set EXAMODELSCOMPILER_TEST_CUDA=1 to run it.
+                cuda = get(ENV, "EXAMODELSCOMPILER_TEST_CUDA", "") == "1"
+                cuda && @eval Main using CUDACore, GPUCompiler, CUDA
+                # loaded just above, so the extension's methods are newer than this function
+                r = Base.invokelatest(compile_library, joinpath(OUT, "orc"), :orc => c; device = cuda ? :cuda : :cpu, INPROC...)
                 lib = CNLPLib.load(r.libpath)
-                h = CNLPLib.CNLPModel(lib, N; prefix = r.prefix)
-                ref = ExaModel(build(), N)
-                sym(s) = CNLPLib.Libdl.dlsym(lib.handle, Symbol(r.prefix, "_", s))
-                ptr(a) = reinterpret(Ptr{Cdouble}, UInt(il(pointer, a)))
-                n, m = ref.meta.nvar, ref.meta.ncon
-                x = 1.0 .+ 0.1 .* sin.(1:n); y = cos.(1:m)
-                cache = mktempdir()
-                withenv("EXAMODELS_KERNEL_CACHE" => cache) do
-                    @test ccall(sym(:device), Int64, (Int64,), h.id) == 2
-                    X = il(AMDGPU.ROCArray, x); Y = il(AMDGPU.ROCArray, y)
-                    o = Ref(0.0)
-                    @test ccall(sym(:obj_d), Int64, (Int64, Ptr{Cdouble}, Ptr{Cdouble}), h.id, ptr(X), o) == 0
-                    @test o[] ≈ NLPModels.obj(ref, x)
-                    for (cb, len, val) in (
-                            (:grad_d, n, NLPModels.grad(ref, x)), (:cons_d, m, NLPModels.cons(ref, x)),
-                            (:jac_d, ref.meta.nnzj, NLPModels.jac_coord(ref, x)),
-                        )
-                        V = il(AMDGPU.zeros, Float64, len)
-                        @test ccall(sym(cb), Int64, (Int64, Ptr{Cdouble}, Ptr{Cdouble}), h.id, ptr(X), ptr(V)) == 0
-                        @test il(Array, V) ≈ val
-                    end
-                    V = il(AMDGPU.zeros, Float64, ref.meta.nnzh)
-                    @test ccall(
-                        sym(:hess_d), Int64, (Int64, Ptr{Cdouble}, Ptr{Cdouble}, Cdouble, Ptr{Cdouble}),
-                        h.id, ptr(X), ptr(Y), 0.5, ptr(V)
-                    ) == 0
-                    @test il(Array, V) ≈ NLPModels.hess_coord(ref, x, y; obj_weight = 0.5)
+                h = CNLPLib.CNLPModel(lib; prefix = "orc")
+                @test NLPModels.obj(h, x) ≈ NLPModels.obj(ref, x)
+                @test NLPModels.grad(h, x) ≈ NLPModels.grad(ref, x)
+                @test NLPModels.hess_coord(h, x, y) ≈ NLPModels.hess_coord(ref, x, y)
+                if cuda
+                    CUDA = Base.invokelatest(getglobal, Main, :CUDA)
+                    il = Base.invokelatest
+                    d = il(CNLPLib.CNLPModel, lib; prefix = "orc", device = :cuda)
+                    X = il(CUDA.CuArray, x)
+                    @test il(NLPModels.obj, d, X) ≈ NLPModels.obj(ref, x)
+                    @test il(Array, il(NLPModels.grad, d, X)) ≈ NLPModels.grad(ref, x)
+                    @test il(Array, il(NLPModels.hess_coord, d, X, il(CUDA.CuArray, y))) ≈ NLPModels.hess_coord(ref, x, y)
                 end
-                # the code objects went into the cache, one per kernel used
-                @test !isempty(readdir(cache))
+            end
+
+            # The device tier sums in a fixed order: repeated obj / grad / cons calls on the same x
+            # give one result bit for bit, equal to the host callbacks of the same library. The model
+            # reaches every summation path: a large objective (the two-pass tree) with x[1] in every
+            # term (the gradient's Seg, about 2 slots per variable: one thread per segment), two rows
+            # augmented with N terms each (a block per segment), R rows augmented with 32 terms each
+            # (32 threads per segment) and N - 1 rows of one term (the in-place k_con path).
+            # `seg_path` is asserted for each, so a threshold change that moves a case off its path
+            # fails here. Needs CUDA, as the oracle testset above.
+            if get(ENV, "EXAMODELSCOMPILER_TEST_CUDA", "") == "1"
+                @testset "device = :cuda, deterministic obj, grad and cons" begin
+                    @eval Main using CUDACore, GPUCompiler, CUDA
+                    il = Base.invokelatest
+                    CUDA = il(getglobal, Main, :CUDA)
+                    function dbuild(cn = ExaCore(nargs = Val(1)))
+                        c, n = cn
+                        @add_var(c, x, n; start = 1.0)
+                        @add_obj(c, (x[i] - 2.0)^2 + 0.5 * x[1] * x[i] for i in 1:n)
+                        @add_con(c, g, x[1] - x[2] for k in 1:2; lcon = -1.0e9, ucon = 1.0e9)
+                        @add_con!(c, g, 1 => x[i]^2 / i for i in 1:n)
+                        @add_con!(c, g, 2 => 1.0e3 * sin(x[i]) for i in 1:n)
+                        @add_con(c, x[i] + x[i + 1] for i in 1:(n - 1); lcon = -10.0, ucon = 10.0)
+                        @add_con(c, h, x[1] for k in 1:R; lcon = -1.0e9, ucon = 1.0e9)
+                        @add_con!(c, h, k => sin(x[32 * (k - 1) + j]) for k in 1:R, j in 1:32)
+                        return c
+                    end
+                    N = 50_000
+                    R = 500
+                    # the constraint blocks' row programs, as the library builds them, and their paths
+                    ref = ExaModel(dbuild(), N)
+                    paths = map(ref.cons) do b
+                        rows = [ExaModels.offset0(b.f, b.itr, i, ExaModels._constraint_dims(b)) for i in 1:length(b.itr)]
+                        allunique(rows) ? :direct : ExaModelsCompiler.seg_path(length(rows), length(unique(rows)))
+                    end
+                    @test count(==(:direct), paths) == 3
+                    @test count(==(:block), paths) == 2
+                    @test count(==(:warp), paths) == 1
+                    @test ExaModelsCompiler.seg_path(2N, N) == :thread     # the gradient: x[i] and x[1] per term
+                    r = il(compile_library, joinpath(OUT, "det"), dbuild(), N; device = :cuda, bundle = true)
+                    lib = CNLPLib.load(r.libpath)
+                    h = il(CNLPLib.CNLPModel, lib, N; prefix = r.prefix)
+                    d = il(CNLPLib.CNLPModel, lib, N; prefix = r.prefix, device = :cuda)
+                    x = 1.0 .+ sin.(1:N)
+                    X = il(CUDA.CuArray, x)
+                    o = [il(NLPModels.obj, d, X) for _ in 1:10]
+                    g = [il(Array, il(NLPModels.grad, d, X)) for _ in 1:10]
+                    cv = [il(Array, il(NLPModels.cons, d, X)) for _ in 1:10]
+                    @test length(unique(o)) == 1
+                    @test length(unique(g)) == 1
+                    @test length(unique(cv)) == 1
+                    @test o[1] ≈ NLPModels.obj(h, x) rtol = 1.0e-12
+                    @test g[1] ≈ NLPModels.grad(h, x) rtol = 1.0e-12
+                    @test cv[1] ≈ NLPModels.cons(h, x) rtol = 1.0e-12
+                end
+            end
+
+            # The AMD device tier: kernels shipped as bitcode, compiled through comgr on first
+            # use into a fresh cache. Needs an AMD GPU and AMDGPU, GPUCompiler in the environment;
+            # set EXAMODELSCOMPILER_TEST_AMDGPU=1 to run it. CNLPLib has no AMD backend, so the
+            # device callbacks are called directly, on ROCArray pointers.
+            if get(ENV, "EXAMODELSCOMPILER_TEST_AMDGPU", "") == "1"
+                @testset "device = :amdgpu, every device callback against the model" begin
+                    @eval Main using AMDGPU, GPUCompiler
+                    il = Base.invokelatest
+                    AMDGPU = Base.invokelatest(getglobal, Main, :AMDGPU)
+                    N = 50
+                    r = il(compile_library, joinpath(OUT, "amd"), build(), N; device = :amdgpu, INPROC...)
+                    lib = CNLPLib.load(r.libpath)
+                    h = CNLPLib.CNLPModel(lib, N; prefix = r.prefix)
+                    ref = ExaModel(build(), N)
+                    sym(s) = CNLPLib.Libdl.dlsym(lib.handle, Symbol(r.prefix, "_", s))
+                    ptr(a) = reinterpret(Ptr{Cdouble}, UInt(il(pointer, a)))
+                    n, m = ref.meta.nvar, ref.meta.ncon
+                    x = 1.0 .+ 0.1 .* sin.(1:n); y = cos.(1:m)
+                    cache = mktempdir()
+                    withenv("EXAMODELS_KERNEL_CACHE" => cache) do
+                        @test ccall(sym(:device), Int64, (Int64,), h.id) == 2
+                        X = il(AMDGPU.ROCArray, x); Y = il(AMDGPU.ROCArray, y)
+                        o = Ref(0.0)
+                        @test ccall(sym(:obj_d), Int64, (Int64, Ptr{Cdouble}, Ptr{Cdouble}), h.id, ptr(X), o) == 0
+                        @test o[] ≈ NLPModels.obj(ref, x)
+                        for (cb, len, val) in (
+                                (:grad_d, n, NLPModels.grad(ref, x)), (:cons_d, m, NLPModels.cons(ref, x)),
+                                (:jac_d, ref.meta.nnzj, NLPModels.jac_coord(ref, x)),
+                            )
+                            V = il(AMDGPU.zeros, Float64, len)
+                            @test ccall(sym(cb), Int64, (Int64, Ptr{Cdouble}, Ptr{Cdouble}), h.id, ptr(X), ptr(V)) == 0
+                            @test il(Array, V) ≈ val
+                        end
+                        V = il(AMDGPU.zeros, Float64, ref.meta.nnzh)
+                        @test ccall(
+                            sym(:hess_d), Int64, (Int64, Ptr{Cdouble}, Ptr{Cdouble}, Cdouble, Ptr{Cdouble}),
+                            h.id, ptr(X), ptr(Y), 0.5, ptr(V)
+                        ) == 0
+                        @test il(Array, V) ≈ NLPModels.hess_coord(ref, x, y; obj_weight = 0.5)
+                    end
+                    # the code objects went into the cache, one per kernel used
+                    @test !isempty(readdir(cache))
+                end
             end
         end
     end
