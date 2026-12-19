@@ -5,7 +5,7 @@ Compiles an ExaModels `ExaCore` into a shared library implementing the
 a plain C interface, on the CPU and optionally on an NVIDIA GPU (`device = :cuda`) or an
 AMD GPU (`device = :amdgpu`), with no Julia installation needed by the consumer. (AMD
 kernels are compiled for the GPU found on first use, through ROCm, and cached on disk.) Libraries
-are consumed from Julia by [CNLPLib.jl](https://github.com/madsuite-org/CNLPLib.jl),
+are consumed from Julia by [CNLPLib.jl](https://github.com/madsuite-org/cnlplib/tree/main/interfaces/CNLPLib.jl),
 from Python by `cnlplib`, and from C through `cnlp.h`.
 
 ```julia

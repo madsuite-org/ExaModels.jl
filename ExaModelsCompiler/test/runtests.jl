@@ -27,10 +27,10 @@ module ExaModelsCompilerTest
     end
 
     const OUT = get(ENV, "EXAMODELSCOMPILER_TEST_OUT", joinpath(tempdir(), "examodelscompiler_test"))
-    # Libraries loaded back into this process: unbundled on Linux and macOS, where they share
-    # its runtime, and bundled on Windows, where an unbundled library's entry points abort on
-    # the first call (jl_init_threadtls).
-    const INPROC = (; bundle = Sys.iswindows())
+    # Libraries loaded back into this process are bundled: CNLPLib.load refuses an unbundled
+    # library, whose entry points would share this process's runtime and abort on the first
+    # call (jl_init_threadtls).
+    const INPROC = (; bundle = true)
 
     # A NAMED function in Main, for the argfun guard test: Main is its own
     # moduleroot, so only the package-ownership check refuses it. Defined here so
@@ -404,31 +404,10 @@ module ExaModelsCompilerTest
                 @test filesize(u.libpath) < filesize(r.libpath) * 10 # far smaller than bundled
 
                 if Sys.islinux()
-                    # In-process consumption: CNLPLib detects the standard
-                    # libjulia NEEDED and provisions a load-time private runtime
-                    # (loading this library as-is would abort the process, so
-                    # this block passing IS the mechanism working). The bundled
-                    # `rosen` runtime above is already resident: the two must
-                    # coexist.
-                    ulib = CNLPLib.load(u.libpath)
-                    N = 17
-                    um = CNLPLib.CNLPModel(ulib, N; prefix = u.prefix)
-                    ref = ExaModel(build(), N)
-                    x = collect(range(0.5, 3.0; length = N))
-                    @test um.meta.nvar == ref.meta.nvar == N
-                    @test NLPModels.obj(um, x) ≈ NLPModels.obj(ref, x)
-                    @test NLPModels.grad(um, x) ≈ NLPModels.grad(ref, x)
-                    @test NLPModels.cons(um, x) ≈ NLPModels.cons(ref, x)
-                    res = NLPModelsIpopt.ipopt(um; print_level = 0)
-                    @test res.solution ≈ fill(2.0, N) atol = 1.0e-5
-                    # And the bundled library is still alive next to it.
-                    @test NLPModels.obj(
-                        CNLPLib.CNLPModel(lib, 5; prefix = r.prefix),
-                        fill(1.0, 5)
-                    ) ≈ 5.0
-                else
-                    # The Python leg below is the consumer for this form here.
-                    @info "in-process unbundled loading is Linux-only; skipped"
+                    # Loaded into this process as-is it would abort on its first
+                    # call, so CNLPLib refuses it, reading its NEEDED entries. The
+                    # Python leg below is the consumer for this form.
+                    @test_throws ArgumentError CNLPLib.load(u.libpath)
                 end
             end
 
@@ -976,8 +955,8 @@ module ExaModelsCompilerTest
                 ) == 3          # wrong length
 
                 # Wrong-arity and incomplete data are the consumer's errors, not
-                # aborts: the library reports, the consumer explains.
-                @test_throws ErrorException CNLPLib.CNLPModel(
+                # aborts: the consumer checks them against the published schema.
+                @test_throws ArgumentError CNLPLib.CNLPModel(
                     slib, S_N, S_V0; prefix = "structm"
                 )
 
