@@ -91,8 +91,9 @@ end
 # and `expr`.
 abstract type AbstractBin end
 
-# This is an `expr`. It gets added to the objective.
-struct ObjectiveBin <:AbstractBin end
+# This is an `expr`. It gets added to the objective. `T` is the element type of
+# the model, used for the constants that `update_bin!` creates.
+struct ObjectiveBin{T} <: AbstractBin end
 
 # Things are passed through unchanged.
 (::ObjectiveBin)(f) = f
@@ -101,9 +102,18 @@ struct ObjectiveBin <:AbstractBin end
 (::ObjectiveBin)(f::Real) = ExaModels.Null(f)
 
 # This is a `row => expr`. We keep the row in a closure.
-struct ConstraintBin <: AbstractBin
+struct ConstraintBin{T} <: AbstractBin
     row::Int
 end
+
+# Without a type, constants created by `update_bin!` are `Float64`.
+ObjectiveBin() = ObjectiveBin{Float64}()
+
+ConstraintBin(row::Int) = ConstraintBin{Float64}(row)
+
+_value_type(::ObjectiveBin{T}) where {T} = T
+
+_value_type(::ConstraintBin{T}) where {T} = T
 
 # When passing, we convert to a pair.
 (bin::ConstraintBin)(f) = bin.row => f
@@ -168,7 +178,7 @@ function update_bin!(
         # `@constraint(model, lhs <= rhs)` normalizes to `lhs - rhs <= 0`.
         update_bin!(bins, fn, f.args[1])
         if !_is_zero(f.args[2])
-            rhs = MOI.Utilities.operate(-, Float64, f.args[2])
+            rhs = MOI.Utilities.operate(-, _value_type(fn), f.args[2])
             update_bin!(bins, fn(rhs))
         end
         return bins
@@ -177,7 +187,7 @@ function update_bin!(
     end
     # Optimization: if the expression is a `:+`, add the child arguments as
     # separate terms. This keeps the size of the expressions small for ExaModels.
-    constant = 0.0
+    constant = zero(_value_type(fn))
     for arg in f.args
         if arg isa MOI.ScalarAffineFunction
             for term in arg.terms
@@ -203,6 +213,30 @@ function update_bin!(
     end
     return bins
 end
+
+# _convert
+
+# MOI data from a source with another coefficient type (e.g., a `Float64` JuMP
+# model copied into an `Optimizer{Float32}`) is converted to `T` when it is
+# added, so the model only stores `T` values.
+_convert(::Type{T}, f::MOI.VariableIndex) where {T} = f
+
+_convert(::Type{T}, x::Real) where {T} = convert(T, x)
+
+function _convert(::Type{T}, f::MOI.ScalarAffineFunction) where {T}
+    return convert(MOI.ScalarAffineFunction{T}, f)
+end
+
+function _convert(::Type{T}, f::MOI.ScalarQuadraticFunction) where {T}
+    return convert(MOI.ScalarQuadraticFunction{T}, f)
+end
+
+function _convert(::Type{T}, f::MOI.ScalarNonlinearFunction) where {T}
+    return MOI.ScalarNonlinearFunction(f.head, Any[_convert(T, a) for a in f.args])
+end
+
+# Integer constants such as the exponent in `x^2` are kept as they are.
+_convert(::Type{T}, x::Integer) where {T} = x
 
 # _exafy
 
@@ -405,6 +439,10 @@ mutable struct Optimizer{T} <: MOI.AbstractOptimizer
     # rebuilding; any structural change sets `exa_model = nothing`.
     exa_model::Any
     exa_param::Any
+    # The coefficient type of the source data (e.g., `Float64` for a JuMP model
+    # copied into an `Optimizer{Float32}`). Results are returned in this type
+    # where the caller expects it, see `MOI.ObjectiveValue`.
+    source_type::Type
 
     function Optimizer{T}(solver, backend = nothing; kwargs...) where {T}
         return new(
@@ -425,6 +463,7 @@ mutable struct Optimizer{T} <: MOI.AbstractOptimizer
             Bin[],
             nothing,
             nothing,
+            T,
         )
     end
 end
@@ -446,7 +485,22 @@ function MOI.empty!(model::ExaModelsMOI.Optimizer)
     empty!(model.ucon)
     empty!(model.cons)
     empty!(model.objs)
+    model.source_type = eltype(model.lvar)
     _invalidate!(model)
+    return
+end
+
+_source_type(::Union{MOI.ScalarAffineFunction{S},MOI.ScalarQuadraticFunction{S}}) where {S} = S
+
+_source_type(::Union{MOI.GreaterThan{S},MOI.LessThan{S},MOI.EqualTo{S},MOI.Interval{S},MOI.Parameter{S}}) where {S} = S
+
+_source_type(::Any) = nothing
+
+function _note_source_type!(model::Optimizer, x)
+    S = _source_type(x)
+    if S !== nothing
+        model.source_type = S
+    end
     return
 end
 
@@ -491,8 +545,8 @@ function MOI.supports(
     T,
     F<:Union{
         MOI.VariableIndex,
-        MOI.ScalarAffineFunction{T},
-        MOI.ScalarQuadraticFunction{T},
+        MOI.ScalarAffineFunction{<:AbstractFloat},
+        MOI.ScalarQuadraticFunction{<:AbstractFloat},
         MOI.ScalarNonlinearFunction,
     },
 }
@@ -507,13 +561,14 @@ function MOI.set(
     T,
     F<:Union{
         MOI.VariableIndex,
-        MOI.ScalarAffineFunction{T},
-        MOI.ScalarQuadraticFunction{T},
+        MOI.ScalarAffineFunction{<:AbstractFloat},
+        MOI.ScalarQuadraticFunction{<:AbstractFloat},
         MOI.ScalarNonlinearFunction,
     },
 }
     empty!(model.objs)
-    update_bin!(model.objs, ObjectiveBin(), f)
+    _note_source_type!(model, f)
+    update_bin!(model.objs, ObjectiveBin{T}(), _convert(T, f))
     _invalidate!(model)
     return
 end
@@ -531,16 +586,17 @@ end
 # MOI.add_constrained_variable
 
 function MOI.supports_add_constrained_variable(
-    ::Optimizer{T},
-    ::Type{MOI.Parameter{T}},
-) where {T}
+    ::Optimizer,
+    ::Type{<:MOI.Parameter{<:AbstractFloat}},
+)
     return true
 end
 
 function MOI.add_constrained_variable(
-    model::Optimizer{T},
-    set::MOI.Parameter{T},
-) where {T}
+    model::Optimizer,
+    set::MOI.Parameter{<:AbstractFloat},
+)
+    _note_source_type!(model, set)
     push!(model.pstart, set.value)
     _invalidate!(model)
     index = PARAMETER_INDEX_THRESHOLD + length(model.pstart)
@@ -552,34 +608,34 @@ end
 # the next `optimize!` writes it into the cached model instead of rebuilding.
 
 function MOI.is_valid(
-    model::Optimizer{T},
-    ci::MOI.ConstraintIndex{MOI.VariableIndex,MOI.Parameter{T}},
-) where {T}
+    model::Optimizer,
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,<:MOI.Parameter{<:AbstractFloat}},
+)
     return 1 <= ci.value - PARAMETER_INDEX_THRESHOLD <= length(model.pstart)
 end
 
 function MOI.supports(
-    ::Optimizer{T},
+    ::Optimizer,
     ::MOI.ConstraintSet,
-    ::Type{MOI.ConstraintIndex{MOI.VariableIndex,MOI.Parameter{T}}},
-) where {T}
+    ::Type{<:MOI.ConstraintIndex{MOI.VariableIndex,<:MOI.Parameter{<:AbstractFloat}}},
+)
     return true
 end
 
 function MOI.get(
-    model::Optimizer{T},
+    model::Optimizer,
     ::MOI.ConstraintSet,
-    ci::MOI.ConstraintIndex{MOI.VariableIndex,MOI.Parameter{T}},
-) where {T}
-    return MOI.Parameter(model.pstart[ci.value - PARAMETER_INDEX_THRESHOLD])
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,MOI.Parameter{S}},
+) where {S<:AbstractFloat}
+    return MOI.Parameter{S}(model.pstart[ci.value - PARAMETER_INDEX_THRESHOLD])
 end
 
 function MOI.set(
-    model::Optimizer{T},
+    model::Optimizer,
     ::MOI.ConstraintSet,
-    ci::MOI.ConstraintIndex{MOI.VariableIndex,MOI.Parameter{T}},
-    set::MOI.Parameter{T},
-) where {T}
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,MOI.Parameter{S}},
+    set::MOI.Parameter{S},
+) where {S<:AbstractFloat}
     model.pstart[ci.value - PARAMETER_INDEX_THRESHOLD] = set.value
     return
 end
@@ -593,10 +649,10 @@ function MOI.supports_constraint(
 ) where {
     T,
     S<:Union{
-        MOI.GreaterThan{T},
-        MOI.LessThan{T},
-        MOI.EqualTo{T},
-        MOI.Interval{T},
+        MOI.GreaterThan{<:AbstractFloat},
+        MOI.LessThan{<:AbstractFloat},
+        MOI.EqualTo{<:AbstractFloat},
+        MOI.Interval{<:AbstractFloat},
     },
 }
     return true
@@ -626,13 +682,14 @@ function MOI.add_constraint(
     model::Optimizer{T},
     f::MOI.VariableIndex,
     s::Union{
-        MOI.GreaterThan{T},
-        MOI.LessThan{T},
-        MOI.EqualTo{T},
-        MOI.Interval{T},
+        MOI.GreaterThan{<:AbstractFloat},
+        MOI.LessThan{<:AbstractFloat},
+        MOI.EqualTo{<:AbstractFloat},
+        MOI.Interval{<:AbstractFloat},
     },
 ) where {T}
     @assert f.value < PARAMETER_INDEX_THRESHOLD
+    _note_source_type!(model, s)
     _update_bound(model, f.value, s)
     _invalidate!(model)
     return MOI.ConstraintIndex{typeof(f),typeof(s)}(f.value)
@@ -652,7 +709,7 @@ function MOI.set(
     model::Optimizer{T},
     ::MOI.VariablePrimalStart,
     x::MOI.VariableIndex,
-    value::Union{Nothing,T},
+    value::Union{Nothing,Real},
 ) where {T}
     @assert x.value < PARAMETER_INDEX_THRESHOLD
     model.startvar[x.value] = something(value, zero(T))
@@ -669,15 +726,15 @@ function MOI.supports_constraint(
 ) where {
     T,
     F<:Union{
-        MOI.ScalarAffineFunction{T},
-        MOI.ScalarQuadraticFunction{T},
+        MOI.ScalarAffineFunction{<:AbstractFloat},
+        MOI.ScalarQuadraticFunction{<:AbstractFloat},
         MOI.ScalarNonlinearFunction,
     },
     S<:Union{
-        MOI.GreaterThan{T},
-        MOI.LessThan{T},
-        MOI.EqualTo{T},
-        MOI.Interval{T},
+        MOI.GreaterThan{<:AbstractFloat},
+        MOI.LessThan{<:AbstractFloat},
+        MOI.EqualTo{<:AbstractFloat},
+        MOI.Interval{<:AbstractFloat},
     },
 }
     return true
@@ -694,19 +751,20 @@ _bounds(s::MOI.LessThan{T}) where {T} = (typemin(T), s.upper)
 function MOI.add_constraint(
     model::Optimizer{T},
     f::Union{
-        MOI.ScalarAffineFunction{T},
-        MOI.ScalarQuadraticFunction{T},
+        MOI.ScalarAffineFunction{<:AbstractFloat},
+        MOI.ScalarQuadraticFunction{<:AbstractFloat},
         MOI.ScalarNonlinearFunction,
     },
     s::Union{
-        MOI.GreaterThan{T},
-        MOI.LessThan{T},
-        MOI.EqualTo{T},
-        MOI.Interval{T},
+        MOI.GreaterThan{<:AbstractFloat},
+        MOI.LessThan{<:AbstractFloat},
+        MOI.EqualTo{<:AbstractFloat},
+        MOI.Interval{<:AbstractFloat},
     },
 ) where {T}
     row = length(model.lcon) + 1
-    update_bin!(model.cons, ConstraintBin(row), f)
+    _note_source_type!(model, s)
+    update_bin!(model.cons, ConstraintBin{T}(row), _convert(T, f))
     l, u = _bounds(s)
     push!(model.lcon, l)
     push!(model.ucon, u)
@@ -883,10 +941,10 @@ function _reduced_cost(model, col)
     return model.result.multipliers_L[col] - model.result.multipliers_U[col]
 end
 function MOI.get(
-    model::Optimizer{T},
+    model::Optimizer,
     attr::MOI.ConstraintDual,
-    ci::MOI.ConstraintIndex{MOI.VariableIndex,MOI.LessThan{T}},
-) where {T}
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,<:MOI.LessThan},
+)
     MOI.check_result_index_bounds(model, attr)
     rc = _reduced_cost(model, ci.value)
     return min(zero(rc), _scale(model) * rc)
@@ -895,18 +953,18 @@ end
 function MOI.get(
     model::Optimizer,
     attr::MOI.ConstraintDual,
-    ci::MOI.ConstraintIndex{MOI.VariableIndex,MOI.GreaterThan{T}},
-) where {T}
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,<:MOI.GreaterThan},
+)
     MOI.check_result_index_bounds(model, attr)
     rc = _reduced_cost(model, ci.value)
     return max(zero(rc), _scale(model) * rc)
 end
 
 function MOI.get(
-    model::Optimizer{T},
+    model::Optimizer,
     attr::MOI.ConstraintDual,
-    ci::MOI.ConstraintIndex{MOI.VariableIndex,S},
-) where {T,S<:Union{MOI.Interval{T},MOI.EqualTo{T}}}
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,<:Union{MOI.Interval,MOI.EqualTo}},
+)
     MOI.check_result_index_bounds(model, attr)
     return _scale(model) * _reduced_cost(model, ci.value)
 end
@@ -919,7 +977,7 @@ MOI.get(model::Optimizer, ::MOI.ResultCount) = model.result !== nothing ? 1 : 0
 
 function MOI.get(model::Optimizer, attr::MOI.ObjectiveValue)
     MOI.check_result_index_bounds(model, attr)
-    return model.result.objective
+    return convert(model.source_type, model.result.objective)
 end
 
 # MOI.SolveTimeSec

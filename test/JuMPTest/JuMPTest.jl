@@ -23,6 +23,8 @@ import ..solver_tolerance
 # drop its device coverage.
 const HOST_ONLY_TESTS = (
     :test_fixed_variable_e2etest,
+    :test_float32_optimizer_float64_model,
+    :test_float64_model_to_float32,
     :test_generic_e2etest,
     :test_madnlp_status,
     :test_moi_tests,
@@ -248,6 +250,103 @@ function test_generic_e2etest()
     # stored plain on every backend
     @test length(em.cons) == 2
     @test eltype(em.cons[1].itr) <: Tuple{Int, Float32, Int}
+    return
+end
+
+_has_float64(::Type{Float64}) = true
+_has_float64(T::Type{<:Tuple}) = any(_has_float64, fieldtypes(T))
+_has_float64(::Type) = false
+
+# Issue #371: a Float64 JuMP model converted with `T = Float32`.
+function test_float64_model_to_float32()
+    m = JuMP.Model()
+    JuMP.@variable(m, x, start = 1.0)
+    JuMP.@objective(m, Min, (x - 2)^2)
+    em = ExaModels.ExaModel(m; T = Float32)
+    @test em isa ExaModels.ExaModel{Float32}
+    @test em.meta.x0 == Float32[1]
+    m = JuMP.Model()
+    JuMP.@variable(m, -1 <= y[1:2] <= 3, start = 0.5)
+    JuMP.@variable(m, p in JuMP.Parameter(2.0))
+    JuMP.@constraint(m, y[1] + 2y[2] >= 1)
+    JuMP.@constraint(m, y[1]^2 + y[2] <= 4)
+    JuMP.@constraint(m, sin(y[1]) - y[2] + 0.5 == p)
+    JuMP.@objective(m, Min, (y[1] - p)^2 + exp(y[2]) - 3.0)
+    e32 = ExaModels.ExaModel(m; T = Float32)
+    e64 = ExaModels.ExaModel(m)
+    @test e32 isa ExaModels.ExaModel{Float32}
+    for f in (:x0, :lvar, :uvar, :lcon, :ucon)
+        v32, v64 = getfield(e32.meta, f), getfield(e64.meta, f)
+        @test eltype(v32) == Float32
+        @test v32 == Float32.(v64)
+    end
+    @test !any(c -> _has_float64(eltype(c.itr)), e32.cons)
+    @test !any(o -> _has_float64(eltype(o.itr)), e32.objs)
+    z = Float32[0.3, -0.2]
+    @test NLPModels.obj(e32, z) isa Float32
+    @test NLPModels.obj(e32, z) ≈ NLPModels.obj(e64, Float64.(z))
+    @test NLPModels.cons(e32, z) isa Vector{Float32}
+    @test NLPModels.cons(e32, z) ≈ NLPModels.cons(e64, Float64.(z))
+    return
+end
+
+function _float64_model_for_float32(T)
+    m = JuMP.Model(
+        () -> ExaModels.Optimizer{T}(
+            MadNLP.madnlp;
+            print_level = MadNLP.ERROR,
+            tol = 1e-7,
+        ),
+    )
+    JuMP.@variable(m, -1 <= x[1:2] <= 1.5, start = 0.5)
+    JuMP.@variable(m, y >= 0)
+    JuMP.@variable(m, z == 0.25)
+    JuMP.@variable(m, p in JuMP.Parameter(2.0))
+    JuMP.@constraint(m, ca, x[1] + 2x[2] + y >= 1)
+    JuMP.@constraint(m, ci, -2 <= x[1] - x[2] <= 2)
+    JuMP.@constraint(m, cq, x[1]^2 + x[2]^2 <= 1)
+    JuMP.@constraint(m, cn, sin(x[1]) + y == 0.5)
+    JuMP.@objective(m, Min, (x[1] - p)^2 + (x[2] - 1)^2 + y + z)
+    JuMP.optimize!(m)
+    return m
+end
+
+# A Float64 JuMP model solved through `ExaModels.Optimizer{Float32}`, with every
+# result read back through JuMP and compared with the Float64 solve.
+function test_float32_optimizer_float64_model()
+    m64 = _float64_model_for_float32(Float64)
+    m32 = _float64_model_for_float32(Float32)
+    @test JuMP.termination_status(m64) == MOI.LOCALLY_SOLVED
+    @test JuMP.termination_status(m32) == MOI.LOCALLY_SOLVED
+    tol = 1e-4
+    @test JuMP.objective_value(m32) isa Float64
+    @test JuMP.objective_value(m32) ≈ JuMP.objective_value(m64) atol = tol
+    for name in (:x, :y, :z)
+        @test JuMP.value.(m32[name]) ≈ JuMP.value.(m64[name]) atol = tol
+    end
+    @test JuMP.value(m32[:x][1]) isa Float64
+    for name in (:ca, :ci, :cq, :cn)
+        @test JuMP.value(m32[name]) isa Float64
+        @test JuMP.dual(m32[name]) isa Float64
+        @test JuMP.value(m32[name]) ≈ JuMP.value(m64[name]) atol = tol
+        @test JuMP.dual(m32[name]) ≈ JuMP.dual(m64[name]) atol = tol
+    end
+    for ref in (JuMP.LowerBoundRef, JuMP.UpperBoundRef)
+        for (v32, v64) in zip(m32[:x], m64[:x])
+            @test JuMP.dual(ref(v32)) ≈ JuMP.dual(ref(v64)) atol = tol
+        end
+    end
+    @test JuMP.dual(JuMP.LowerBoundRef(m32[:y])) ≈
+          JuMP.dual(JuMP.LowerBoundRef(m64[:y])) atol = tol
+    @test JuMP.dual(JuMP.FixRef(m32[:z])) ≈ JuMP.dual(JuMP.FixRef(m64[:z])) atol = tol
+    # A parameter update re-solves with the cached Float32 model.
+    for m in (m32, m64)
+        JuMP.set_parameter_value(m[:p], 0.0)
+        JuMP.optimize!(m)
+    end
+    @test JuMP.parameter_value(m32[:p]) == 0.0
+    @test JuMP.value.(m32[:x]) ≈ JuMP.value.(m64[:x]) atol = tol
+    @test JuMP.objective_value(m32) ≈ JuMP.objective_value(m64) atol = tol
     return
 end
 
