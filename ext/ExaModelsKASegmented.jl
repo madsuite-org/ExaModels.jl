@@ -425,3 +425,12 @@ function _obj_sum(m, x)
     _obj_fused!(m.ext.backend, partial, m.ext.objplan.poff, m.objs, x, m.θ)
     return ExaModels.sum(partial)
 end
+
+# the same, summed into the one-element array `f` on the device
+function _obj_sum!(m, x, f)
+    partial = m.ext.objplan.partial
+    isempty(partial) && return fill!(f, zero(eltype(f)))
+    _obj_fused!(m.ext.backend, partial, m.ext.objplan.poff, m.objs, x, m.θ)
+    sum!(reshape(f, 1), partial)
+    return f
+end

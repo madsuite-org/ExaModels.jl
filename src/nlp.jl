@@ -2564,6 +2564,18 @@ function obj(m::AbstractExaModel, x::AbstractVector)
     return _obj(m.objs, x, m.θ)
 end
 
+"""
+    obj!(m::AbstractExaModel, x, f)
+
+The objective at `x`, written into `f`, an array with one element of the storage type of `x`.
+A model on a KernelAbstractions backend computes it without leaving the device.
+"""
+function obj!(m::AbstractExaModel, x::AbstractVector, f::AbstractArray)
+    length(f) == 1 || throw(DimensionMismatch("f has $(length(f)) elements; obj! writes one"))
+    fill!(f, obj(m, x))
+    return f
+end
+
 # Walked with `Base.tail`, like the other block walkers: destructuring the
 # argument as `(obj, objs...)` goes through `Base.rest`, which is not inferred
 # for more than 10 remaining blocks, so `juliac --trim=safe` rejects models

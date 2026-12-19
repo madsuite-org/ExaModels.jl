@@ -31,6 +31,7 @@ import Adapt: adapt
 import NLPModels:
     NLPModels,
     obj,
+    obj!,
     cons!,
     grad!,
     jac_coord!,

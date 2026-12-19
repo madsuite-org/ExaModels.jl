@@ -191,6 +191,12 @@ function runtests()
                         @testset "Backend test" begin
                             test_nlp(m0, m1; full = true, tol = sol_tolerance(eltype(m0.meta.x0), eltype(m1.inner.meta.x0)))
                         end
+                        @testset "obj!" begin
+                            x = copy(m.meta.x0)
+                            f = similar(x, 1)
+                            @test NLPModels.obj!(m, x, f) === f
+                            @test Array(f)[1] ≈ NLPModels.obj(m, x)
+                        end
                         @testset "API test" begin
                             result1 = madnlp(m1; print_level = MadNLP.ERROR, tol = solver_tolerance(eltype(m1.inner.meta.x0)))
                             test_api(result1, vars1, cons1, vars2, cons2, objective_sense(jm) == MIN_SENSE; tol = sol_tolerance(eltype(m1.inner.meta.x0)))
