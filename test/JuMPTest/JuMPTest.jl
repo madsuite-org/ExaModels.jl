@@ -24,7 +24,7 @@ import ..solver_tolerance
 const HOST_ONLY_TESTS = (
     :test_fixed_variable_e2etest,
     :test_float32_optimizer_float64_model,
-    :test_float64_model_to_float32,
+    :test_float32_optimizer_nonlinear_objective,
     :test_generic_e2etest,
     :test_madnlp_status,
     :test_moi_tests,
@@ -287,6 +287,46 @@ function test_float64_model_to_float32()
     @test NLPModels.obj(e32, z) ≈ NLPModels.obj(e64, Float64.(z))
     @test NLPModels.cons(e32, z) isa Vector{Float32}
     @test NLPModels.cons(e32, z) ≈ NLPModels.cons(e64, Float64.(z))
+    w = Float32[1.5, -0.5, 2.0]
+    for (f32, f64) in (
+        (NLPModels.grad(e32, z), NLPModels.grad(e64, Float64.(z))),
+        (NLPModels.jac_coord(e32, z), NLPModels.jac_coord(e64, Float64.(z))),
+        (NLPModels.hess_coord(e32, z, w), NLPModels.hess_coord(e64, Float64.(z), Float64.(w))),
+    )
+        @test f32 isa Vector{Float32}
+        @test f32 ≈ f64
+    end
+    @testset "$backend" for backend in BACKENDS
+        eb = ExaModels.ExaModel(m; T = Float32, backend)
+        @test eb isa ExaModels.ExaModel{Float32}
+        zb = ExaModels.convert_array(z, backend)
+        wb = ExaModels.convert_array(w, backend)
+        @test NLPModels.obj(eb, zb) ≈ NLPModels.obj(e32, z)
+        @test Array(NLPModels.cons(eb, zb)) ≈ NLPModels.cons(e32, z)
+        @test Array(NLPModels.grad(eb, zb)) ≈ NLPModels.grad(e32, z)
+        @test Array(NLPModels.jac_coord(eb, zb)) ≈ NLPModels.jac_coord(e32, z)
+        @test Array(NLPModels.hess_coord(eb, zb, wb)) ≈ NLPModels.hess_coord(e32, z, w)
+    end
+    return
+end
+
+# The data of this model reaches the optimizer only inside a
+# `ScalarNonlinearFunction` and as start values: no bounds, no constraints.
+function test_float32_optimizer_nonlinear_objective()
+    values = Dict{Type,Any}()
+    for T in (Float32, Float64)
+        m = JuMP.Model(
+            () -> ExaModels.Optimizer{T}(MadNLP.madnlp; print_level = MadNLP.ERROR),
+        )
+        JuMP.@variable(m, x, start = -1.2)
+        JuMP.@variable(m, y, start = 1.0)
+        JuMP.@objective(m, Min, (1 - x)^2 + 100 * (y - x^2)^2)
+        JuMP.optimize!(m)
+        @test JuMP.termination_status(m) == MOI.LOCALLY_SOLVED
+        @test JuMP.objective_value(m) isa Float64
+        values[T] = (JuMP.objective_value(m), JuMP.value(x), JuMP.value(y))
+    end
+    @test collect(values[Float32]) ≈ collect(values[Float64]) atol = 1e-4
     return
 end
 

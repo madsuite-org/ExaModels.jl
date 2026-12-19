@@ -440,8 +440,14 @@ mutable struct Optimizer{T} <: MOI.AbstractOptimizer
     exa_model::Any
     exa_param::Any
     # The coefficient type of the source data (e.g., `Float64` for a JuMP model
-    # copied into an `Optimizer{Float32}`). Results are returned in this type
-    # where the caller expects it, see `MOI.ObjectiveValue`.
+    # copied into an `Optimizer{Float32}`), read from every floating-point
+    # value the optimizer receives: sets, parameters, start values, and the
+    # coefficients and constants of functions, including those nested in a
+    # `ScalarNonlinearFunction`. A value of type `T` says nothing, so the field
+    # is `T` until a value of another type arrives, and a model with no
+    # floating-point data at all (e.g., an unbounded `sin(x)` objective without
+    # start values) keeps `T`. Results are returned in this type where the
+    # caller expects it, see `MOI.ObjectiveValue`.
     source_type::Type
 
     function Optimizer{T}(solver, backend = nothing; kwargs...) where {T}
@@ -494,11 +500,23 @@ _source_type(::Union{MOI.ScalarAffineFunction{S},MOI.ScalarQuadraticFunction{S}}
 
 _source_type(::Union{MOI.GreaterThan{S},MOI.LessThan{S},MOI.EqualTo{S},MOI.Interval{S},MOI.Parameter{S}}) where {S} = S
 
+_source_type(x::AbstractFloat) = typeof(x)
+
+function _source_type(f::MOI.ScalarNonlinearFunction)
+    for arg in f.args
+        S = _source_type(arg)
+        if S !== nothing
+            return S
+        end
+    end
+    return nothing
+end
+
 _source_type(::Any) = nothing
 
-function _note_source_type!(model::Optimizer, x)
+function _note_source_type!(model::Optimizer{T}, x) where {T}
     S = _source_type(x)
-    if S !== nothing
+    if S !== nothing && S !== T
         model.source_type = S
     end
     return
@@ -712,6 +730,7 @@ function MOI.set(
     value::Union{Nothing,Real},
 ) where {T}
     @assert x.value < PARAMETER_INDEX_THRESHOLD
+    _note_source_type!(model, value)
     model.startvar[x.value] = something(value, zero(T))
     _invalidate!(model)
     return
