@@ -576,17 +576,35 @@ end
     r === nothing && return nothing
     return (b, r...)
 end
-function _smerge(::Type{T}, kind, cons::Vector{Any}, f, pars, dims, tag, ::Type{E}) where {T, E}
-    for (i, b) in enumerate(cons)
-        if _same_family(b, f, E) && _same_tag(_blocktag(b), tag) &&
-                _appendable(getfield(b, :itr), pars)
+# Dynamic storage: compiled once per element type `T`, not once per block. The
+# family tests read the stored block's type parameters at run time, and the
+# append, which hoists the arriving tree, is a runtime call.
+Base.@nospecializeinfer function _smerge(
+        ::Type{T}, @nospecialize(kind), cons::Vector{Any}, @nospecialize(f), @nospecialize(pars),
+        @nospecialize(dims), @nospecialize(tag), @nospecialize(E::Type),
+    ) where {T}
+    for i in eachindex(cons)
+        b = cons[i]
+        if _same_family_dyn(b, f, E) && _same_tag(_blocktag_dyn(b), tag) && _appendable_dyn(getfield(b, :itr), pars)
             out = copy(cons)
-            out[i] = _merged_append(T, b, f, pars, dims, tag)
+            out[i] = Base.inferencebarrier(_merged_append)(T, b, f, pars, dims, tag)
             return out
         end
     end
     return nothing
 end
+# `_same_family`, `_blocktag` and `_appendable` for a block of unknown type
+function _same_family_dyn(@nospecialize(b), @nospecialize(f), @nospecialize(E))
+    (b isa Constraint || b isa Objective) || return false
+    itr = getfield(b, :itr)
+    itr isa _MergedItr || return false
+    # `D` is the fourth parameter of both merged iterators
+    return typeof(getfield(itr, :rep)) == typeof(f) && typeof(itr).parameters[4] == E
+end
+_blocktag_dyn(@nospecialize(b)) = b isa Constraint ? getfield(b, :tag) : nothing
+# the callers have checked `_merge_itr_ok(pars)`, which is all `MergedRows` asks
+_appendable_dyn(@nospecialize(itr), @nospecialize(pars)) =
+    itr isa SegmentedItr ? typeof(itr).parameters[5] === typeof(pars) : true
 @inline _appendable(m::SegmentedItr{K, S, T, D, I}, pars::I2) where {K, S, T, D, I, I2} = I === I2
 @inline _appendable(m::MergedRows, pars) = _merge_itr_ok(pars)
 @inline _appendable(m, pars) = false

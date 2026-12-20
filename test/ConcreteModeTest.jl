@@ -19,6 +19,23 @@ end
 
 function runtests()
     @testset "Concrete mode" begin
+        @testset "the core's type is inferred across adds in erased storage" begin
+            c = ExaCore()
+            C = typeof(c)
+            c, x = add_var(c, 4)
+            gobj = (x[i]^2 for i in 1:4)
+            gcon = (x[i] * x[i + 1] for i in 1:3)
+            @test Base.return_types(add_obj, (C, typeof(gobj)))[1] <: Tuple{C, Any}
+            @test Base.return_types(add_con, (C, typeof(gcon)))[1] <: Tuple{C, Any}
+            c, g = add_con(c, gcon)
+            gaug = (i => x[i] for i in 1:3)
+            @test Base.return_types(add_con!, (C, typeof(g), typeof(gaug)))[1] <: Tuple{C, Any}
+            # a core that defers something changes type, so it is not asserted
+            c = ExaCore()
+            c, x = add_var(c, 2)
+            c2, _ = add_con(c, x[1] * d.t for d in ExaModels.ArgSource().data)
+            @test typeof(c2) !== typeof(c)
+        end
         @testset "default is type-erased storage" begin
             c = ExaCore()
             @test c.var isa Vector{Any}
