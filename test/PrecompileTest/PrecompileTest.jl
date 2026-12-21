@@ -133,17 +133,11 @@ end
 function _test_stored(r)
     @test r["empty"].trace == String[]
     @test r["empty"].ns == 0
+    @test r["stored"].trace == String[]
+    @test r["stored"].ns == 0
     if VERSION >= v"1.11"
-        @test r["stored"].trace == String[]
-        @test r["stored"].ns == 0
         @test r["stored_buffered"].trace == String[]
         @test r["stored_buffered"].ns == 0
-    else
-        # The `Constraint` constructor, which `add_con` calls by runtime dispatch, is not in
-        # the image on Julia 1.10.
-        @test_broken r["stored"].trace == String[]
-        @test_broken r["stored"].ns == 0
-        @test any(contains("ExaModels.Constraint{"), r["stored"].trace)
     end
     # The timer and the trace both work, so the two above are not vacuous.
     @test r["other"].ns > 0

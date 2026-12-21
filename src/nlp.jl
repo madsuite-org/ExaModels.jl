@@ -1797,14 +1797,18 @@ end
 # compiled once in dynamic storage, one body
 @inline _add_obj_route(::Tuple, c, f, pars, name) = _add_obj(c, f, pars, name)
 @inline function _add_obj_route(::Vector{Any}, c, f, pars, name)
-    core, h = _add_obj_dyn(c, f, pars, name)
+    core, h = _add_obj_dyn(c, f, pars, length(pars), name)
     return _same_core(_core_changes(c, pars), c, core), h
 end
-Base.@nospecializeinfer _add_obj_dyn(c, @nospecialize(f), @nospecialize(pars), @nospecialize(name)) =
-    @inline _add_obj_body(c, f, pars, name)
-_add_obj(c, f, pars, name = nothing) = _add_obj_body(c, f, pars, name)
-@inline function _add_obj_body(c, f, pars, name)
-    nitr = length(pars)
+# The row count comes from the caller, which knows the iterator's type: `length` on an
+# iterator of unknown type is a runtime call that a package image cannot hold for Base's
+# own ranges on Julia 1.10.
+Base.@nospecializeinfer _add_obj_dyn(
+    c, @nospecialize(f), @nospecialize(pars), @nospecialize(nitr), @nospecialize(name),
+) =
+    @inline _add_obj_body(c, f, pars, nitr, name)
+_add_obj(c, f, pars, name = nothing) = _add_obj_body(c, f, pars, length(pars), name)
+@inline function _add_obj_body(c, f, pars, nitr, name)
     nobj = c.nobj + nitr
     obj = Objective(f, _add_time_iter(pars, c.backend))
     # merged into a family, the per-row gradient/Hessian nnz steps come back from
@@ -1938,23 +1942,23 @@ end
 @inline _add_con_route(::Tuple, c, f, pars, dims, start, lcon, ucon, name, tag) =
     _add_con(c, f, pars, dims, start, lcon, ucon, name, tag)
 @inline function _add_con_route(::Vector{Any}, c, f, pars, dims, start, lcon, ucon, name, tag)
-    core, h = _add_con_dyn(c, f, pars, dims, start, lcon, ucon, name, tag)
+    core, h = _add_con_dyn(c, f, pars, length(pars), dims, start, lcon, ucon, name, tag)
     return _same_core(_core_changes(c, pars, start, lcon, ucon), c, core), h
 end
 Base.@nospecializeinfer _add_con_dyn(
-    c, @nospecialize(f), @nospecialize(pars), @nospecialize(dims), @nospecialize(start),
+    c, @nospecialize(f), @nospecialize(pars), @nospecialize(nitr), @nospecialize(dims), @nospecialize(start),
     @nospecialize(lcon), @nospecialize(ucon), @nospecialize(name), @nospecialize(tag),
 ) =
-    @inline _add_con_body(c, f, pars, dims, start, lcon, ucon, name, tag)
+    @inline _add_con_body(c, f, pars, nitr, dims, start, lcon, ucon, name, tag)
 @inline _add_aug_route(::Tuple, c, f, pars, dims, tag) = _add_con!(c, f, pars, dims, tag)
 @inline function _add_aug_route(::Vector{Any}, c, f, pars, dims, tag)
-    core, h = _add_aug_dyn(c, f, pars, dims, tag)
+    core, h = _add_aug_dyn(c, f, pars, length(pars), dims, tag)
     return _same_core(_core_changes(c, pars), c, core), h
 end
 Base.@nospecializeinfer _add_aug_dyn(
-    c, @nospecialize(f), @nospecialize(pars), @nospecialize(dims), @nospecialize(tag),
+    c, @nospecialize(f), @nospecialize(pars), @nospecialize(nitr), @nospecialize(dims), @nospecialize(tag),
 ) =
-    @inline _add_aug_body(c, f, pars, dims, tag)
+    @inline _add_aug_body(c, f, pars, nitr, dims, tag)
 
 # In dynamic storage a block's function is not known to inference (see
 # `_simdfunction_dyn`), so the core the add bodies return is inferred as abstract,
@@ -1982,9 +1986,8 @@ Base.@nospecializeinfer _merge_obj_via(::Vector{Any}, c, @nospecialize(f), @nosp
     Base.inferencebarrier(_merge_obj)(c, f, pars)::Union{Nothing, Tuple{Vector{Any}, Int, Int}}
 
 _add_con(c, f, pars, dims, start, lcon, ucon, name, tag) =
-    _add_con_body(c, f, pars, dims, start, lcon, ucon, name, tag)
-@inline function _add_con_body(c, f, pars, dims, start, lcon, ucon, name, tag)
-    nitr = length(pars)
+    _add_con_body(c, f, pars, length(pars), dims, start, lcon, ucon, name, tag)
+@inline function _add_con_body(c, f, pars, nitr, dims, start, lcon, ucon, name, tag)
     o = c.ncon
     ncon = c.ncon + nitr
 
@@ -2123,10 +2126,9 @@ end
 _constraint_dims(c::Constraint) = Base.size(c.itr)
 _constraint_dims(c::ConstraintAugmentation) = c.dims
 
-_add_con!(c, f, pars, dims, tag) = _add_aug_body(c, f, pars, dims, tag)
-@inline function _add_aug_body(c, f, pars, dims, tag)
+_add_con!(c, f, pars, dims, tag) = _add_aug_body(c, f, pars, length(pars), dims, tag)
+@inline function _add_aug_body(c, f, pars, nitr, dims, tag)
     oa = c.nconaug
-    nitr = length(pars)
     nconaug = c.nconaug + nitr
     con = ConstraintAugmentation(f, _add_time_iter(pars, c.backend), oa, dims, tag)
 
