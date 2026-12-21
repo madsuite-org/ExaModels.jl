@@ -20,6 +20,8 @@
 
 const _EXA_SUM_REF  = GlobalRef(@__MODULE__, :exa_sum)
 const _EXA_PROD_REF = GlobalRef(@__MODULE__, :exa_prod)
+# what `@add_con` and `@add_obj` write for a `sum`: see `LazySum` (sumsplit.jl)
+const _LAZY_SUM_REF = GlobalRef(@__MODULE__, :_lazy_sum)
 
 # Collect all iterator variable names from the LHS of a for-clause.
 # Handles both simple symbols (`j`) and tuple destructuring (`(i, j)`).
@@ -35,17 +37,17 @@ end
 
 # Entry point: locate generators inside an expression and process each one.
 # Non-generator nodes are returned unchanged.
-function _auto_const_gen(expr)
+function _auto_const_gen(expr, sumref = _EXA_SUM_REF)
     expr isa Expr || return expr
     if expr.head == :generator
-        return _process_generator(expr, Set{Symbol}())
+        return _process_generator(expr, Set{Symbol}(), sumref)
     elseif expr.head == :flatten
-        return Expr(:flatten, _auto_const_gen(expr.args[1]))
+        return Expr(:flatten, _auto_const_gen(expr.args[1], sumref))
     elseif expr.head == :call
         # e.g. sum(generator) — recurse into call arguments but keep function name
         new_args = Any[expr.args[1]]
         for i in 2:length(expr.args)
-            push!(new_args, _auto_const_gen(expr.args[i]))
+            push!(new_args, _auto_const_gen(expr.args[i], sumref))
         end
         return Expr(:call, new_args...)
     else
@@ -58,7 +60,7 @@ end
 # `_wrap_free_symbols` for the body.  Any `sum`/`prod` calls in the body are
 # rewritten to `exa_sum`/`exa_prod` with their Val-ranges hoisted into a
 # surrounding `let`-block.
-function _process_generator(gen, outer_vars::Set{Symbol})
+function _process_generator(gen, outer_vars::Set{Symbol}, sumref = _EXA_SUM_REF)
     iter_vars = copy(outer_vars)
     for spec in gen.args[2:end]
         _collect_iter_vars!(iter_vars, spec.args[1])
@@ -71,11 +73,11 @@ function _process_generator(gen, outer_vars::Set{Symbol})
 
     body = gen.args[1]
     if body isa Expr && body.head == :generator
-        new_body = _process_generator(body, iter_vars)
+        new_body = _process_generator(body, iter_vars, sumref)
     elseif body isa Expr && body.head == :flatten
-        new_body = Expr(:flatten, _process_generator(body.args[1], iter_vars))
+        new_body = Expr(:flatten, _process_generator(body.args[1], iter_vars, sumref))
     else
-        new_body = _wrap_free_symbols(body, iter_vars, hoisted)
+        new_body = _wrap_free_symbols(body, iter_vars, hoisted, sumref)
     end
 
     result = Expr(:generator, new_body, gen.args[2:end]...)
@@ -106,7 +108,7 @@ end
 #   • Array bases in indexing expressions  (`a` in `a[i]`)
 #   • Dot-access targets and quoted expressions
 function _wrap_free_symbols(expr, iter_vars::Set{Symbol},
-                            hoisted::Vector{Pair{Symbol,Any}} = Pair{Symbol,Any}[])
+                            hoisted::Vector{Pair{Symbol,Any}} = Pair{Symbol,Any}[], sumref = _EXA_SUM_REF)
     if !(expr isa Expr)
         # Number literals, Symbols, LineNumberNodes — return as-is.
         # Numbers will be handled by the AbstractNode * Real dispatch at
@@ -133,24 +135,29 @@ function _wrap_free_symbols(expr, iter_vars::Set{Symbol},
             range_expr = spec.args[2]
             nested_vars = copy(iter_vars)
             _collect_iter_vars!(nested_vars, iter_lhs)
-            wrapped_body = _wrap_free_symbols(body, nested_vars, hoisted)
-            ref = (fn === :sum || fn isa GlobalRef && fn.name === :sum) ?
-                  _EXA_SUM_REF : _EXA_PROD_REF
+            wrapped_body = _wrap_free_symbols(body, nested_vars, hoisted, sumref)
+            issum = fn === :sum || fn isa GlobalRef && fn.name === :sum
+            # `sumref` is `exa_sum`, or for a lazy sum `_lazy_sum => core`
+            ref = !issum ? _EXA_PROD_REF : sumref isa Pair ? sumref.first : sumref
             # Hoist Val(range) outside the generator closure so juliac can
-            # resolve the concrete type (e.g. Val{1:3}).
+            # resolve the concrete type (e.g. Val{1:3}). A lazy sum asks the core
+            # how to hold the range (`_sum_key`): as a value in dynamic storage.
             val_sym = gensym(:exa_sum_val)
-            push!(hoisted, val_sym => Expr(:call, :Val, range_expr))
+            key = issum && sumref isa Pair ?
+                Expr(:call, GlobalRef(@__MODULE__, :_sum_key), sumref.second, range_expr) :
+                Expr(:call, :Val, range_expr)
+            push!(hoisted, val_sym => key)
             return Expr(:call, ref, Expr(:->, iter_lhs, wrapped_body), val_sym)
         end
         new_args = Any[expr.args[1]]  # keep function name as-is
         for i in 2:length(expr.args)
-            push!(new_args, _wrap_free_symbols(expr.args[i], iter_vars, hoisted))
+            push!(new_args, _wrap_free_symbols(expr.args[i], iter_vars, hoisted, sumref))
         end
         return Expr(:call, new_args...)
     elseif h == :ref
         new_args = Any[expr.args[1]]  # keep array base as-is
         for i in 2:length(expr.args)
-            push!(new_args, _wrap_free_symbols(expr.args[i], iter_vars, hoisted))
+            push!(new_args, _wrap_free_symbols(expr.args[i], iter_vars, hoisted, sumref))
         end
         return Expr(:ref, new_args...)
     elseif h == :generator
@@ -158,17 +165,17 @@ function _wrap_free_symbols(expr, iter_vars::Set{Symbol},
         for spec in expr.args[2:end]
             _collect_iter_vars!(nested_vars, spec.args[1])
         end
-        new_body = _wrap_free_symbols(expr.args[1], nested_vars, hoisted)
+        new_body = _wrap_free_symbols(expr.args[1], nested_vars, hoisted, sumref)
         return Expr(:generator, new_body, expr.args[2:end]...)
     elseif h == :->
         lambda_vars = copy(iter_vars)
         _collect_iter_vars!(lambda_vars, expr.args[1])
-        new_body = _wrap_free_symbols(expr.args[2], lambda_vars, hoisted)
+        new_body = _wrap_free_symbols(expr.args[2], lambda_vars, hoisted, sumref)
         return Expr(:->, expr.args[1], new_body)
     elseif h == :. || h == :quote || h == :macrocall
         return expr
     else
-        return Expr(h, [_wrap_free_symbols(a, iter_vars, hoisted) for a in expr.args]...)
+        return Expr(h, [_wrap_free_symbols(a, iter_vars, hoisted, sumref) for a in expr.args]...)
     end
 end
 

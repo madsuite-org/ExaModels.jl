@@ -6,6 +6,7 @@ const LUKSANVLCEK_APP_DIR = abspath(joinpath(@__DIR__, "..", "LuksanVlcekApp.jl"
 const COPS_APP_DIR = abspath(joinpath(@__DIR__, "..", "COPSApp.jl"))
 const ORACLE_APP_DIR = abspath(joinpath(@__DIR__, "..", "OracleApp.jl"))
 const BUFFERED_APP_DIR = abspath(joinpath(@__DIR__, "..", "BufferedApp.jl"))
+const SUM_APP_DIR = abspath(joinpath(@__DIR__, "..", "SumApp.jl"))
 
 # Compile app_dir into an executable at exe_path using the JuliaC programmatic API.
 # Returns true on success, false if JuliaC API is not available.
@@ -197,6 +198,33 @@ function runtests()
                     result = run(pipeline(ignorestatus(`$exe_path`); stdout = out, stderr = out))
                     @test success(result)
                     @test contains(String(take!(out)), "Ipopt status : 0")
+                end
+                rm(exe_path; force = true)
+            end
+        end
+
+        # ── SumApp ────────────────────────────────────────────────────────────────
+        # Sums at a linear position are split into blocks of their own (sumsplit.jl) by
+        # dispatch on the tree's type, which must be trim-safe in concrete storage.
+        @testset "SumApp" begin
+            exe_path = joinpath(tempdir(), "sum_aot_test" * (Sys.iswindows() ? ".exe" : ""))
+
+            compiled = false
+            @testset "juliac compiles SumApp" begin
+                compiled = _compile_exe(SUM_APP_DIR, exe_path)
+                @test compiled skip = !_HAS_JULIAC_API
+                compiled && @test isfile(exe_path)
+            end
+
+            if compiled
+                @testset "AOT exe: split sums" begin
+                    out = IOBuffer()
+                    result = run(pipeline(ignorestatus(`$exe_path`); stdout = out, stderr = out))
+                    text = String(take!(out))
+                    @test success(result)
+                    # the first constraint and its two sums, and the second constraint
+                    @test contains(text, "constraint blocks : 4")
+                    @test contains(text, "Ipopt status : 0")
                 end
                 rm(exe_path; force = true)
             end

@@ -41,8 +41,10 @@ function _build(backend)
     # a 2-D generator (its iterator is a Matrix): one single-segment family
     c, _ = add_con(c, x[i] * z[j] - 0.2 for i in 1:3, j in 1:2; lcon = -2.0, ucon = 2.0)
     # an `exa_sum` reduction (SumNode) is statically non-mergeable: stored
-    # plain (a generator `sum` folds into `+` nodes and would merge)
-    c, _ = add_con(c, exa_sum(k -> x[k] * z[k], Val(1:3)) + z[i] for i in 1:4; lcon = -3.0, ucon = 3.0)
+    # plain (a generator `sum` folds into `+` nodes and would merge). It sits
+    # under `sin`: at a linear position it would be split out of the block
+    # (sumsplit.jl)
+    c, _ = add_con(c, sin(exa_sum(k -> x[k] * z[k], Val(1:3))) + z[i] for i in 1:4; lcon = -3.0, ucon = 3.0)
     c, _ = add_obj(c, abs2(x[i] - z[i]) for i in 1:n)
     # loop-written objectives: one scalar add per iteration, two variable
     # blocks, collapsing into a single objective family

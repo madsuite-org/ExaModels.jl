@@ -1761,9 +1761,14 @@ Objective
 """
 function add_obj(c::C, gen; name = nothing) where {T, C <: ExaCore{T}}
     gen = _adapt_gen(gen)
-    f = _block_simdfunction(c.obj, T, gen.f(DataSource()), c.nobj, c.nnzg, c.nnzh)
+    tree = gen.f(DataSource())
     pars = gen.iter
-
+    return _add_obj_tree(_sum_split(c, pars, typeof(tree)), c, tree, pars, name)
+end
+# a sum in the linear region of the tree becomes a block of its own (sumsplit.jl)
+@inline _add_obj_tree(::Val{true}, c, tree, pars, name) = _add_obj_split(c, tree, pars, name)
+@inline function _add_obj_tree(::Val{false}, c::ExaCore{T}, tree, pars, name) where {T}
+    f = _block_simdfunction(c.obj, T, _unlazy_in(c.obj, tree), c.nobj, c.nnzg, c.nnzh)
     return _add_obj_route(c.obj, c, f, pars, name)
 end
 
@@ -1887,10 +1892,18 @@ function add_con(
     gen = _get_generator(ns)
     dims = _get_con_dims(ns)
     gen = _adapt_gen(gen)
-    f, pars = _get_function_and_iter(T, gen, c)
-
+    tree, pars = _get_tree_and_iter(gen)
+    return _add_con_tree(_sum_split(c, pars, typeof(tree)), c, tree, pars, dims, start, lcon, ucon, name, tag)
+end
+# a sum in the linear region of the tree becomes a block of its own (sumsplit.jl)
+@inline _add_con_tree(::Val{true}, c, tree, pars, dims, start, lcon, ucon, name, tag) =
+    _add_con_split(c, tree, pars, dims, start, lcon, ucon, name, tag)
+@inline function _add_con_tree(::Val{false}, c::ExaCore{T}, tree, pars, dims, start, lcon, ucon, name, tag) where {T}
+    f = _block_simdfunction(c.cons, T, _unlazy_in(c.cons, tree), c.ncon, c.nnzj, c.nnzh)
     return _add_con_route(c.cons, c, f, pars, dims, start, lcon, ucon, name, tag)
 end
+@inline _get_tree_and_iter(gen::Base.Generator) = gen.f(DataSource()), gen.iter
+@inline _get_tree_and_iter(gen::Tuple{E, I}) where {E <: AbstractNode, I} = gen[1], gen[2]
 
 @inline _get_generator(ns) = (Null(nothing) for _ in _empty_con_itr(ns))
 @inline _get_generator(gen::Tuple{G}) where {G <: Base.Generator} = gen[1]
@@ -3372,7 +3385,7 @@ macro add_obj(exs...)
     isempty(exs) && error("@add_obj requires at least a core and generator argument")
     parts, kwargs = _split_macro_args(exs)
     core = parts[1]
-    xs = [_auto_const_gen(x) for x in parts[2:end]]
+    xs = [_auto_const_gen(x, _LAZY_SUM_REF => core) for x in parts[2:end]]
 
     if length(xs) >= 2 && xs[1] isa Symbol
         name = xs[1]
@@ -3424,7 +3437,7 @@ macro add_con(exs...)
     isempty(exs) && error("@add_con requires at least a core and generator argument")
     parts, kwargs = _split_macro_args(exs)
     core = parts[1]
-    xs = [_auto_const_gen(x) for x in parts[2:end]]
+    xs = [_auto_const_gen(x, _LAZY_SUM_REF => core) for x in parts[2:end]]
 
     if length(xs) >= 2 && xs[1] isa Symbol
         name = xs[1]

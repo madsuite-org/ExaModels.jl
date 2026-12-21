@@ -128,6 +128,18 @@ function _buffered_workload(n = 4)
     return precompile_callbacks(ExaModel(c))
 end
 
+# A sum at a linear position, which is split into a block of its own (sumsplit.jl): the
+# code that adds the blocks does not depend on the model.
+function _sum_workload(n = 4)
+    c = ExaCore()
+    c, x = add_var(c, n + 2; start = ones(n + 2))
+    v = Val(1:2)
+    c, _ = add_obj(c, x[i]^2 - exa_sum(j -> x[i + j], v) for i in 1:n)
+    data = [(i = i, a = 0.5 * i) for i in 1:n]
+    c, _ = add_con(c, d.a * x[d.i] + 2 * exa_sum(j -> sin(x[d.i + j]) * x[d.i], v) for d in data)
+    return precompile_callbacks(ExaModel(c))
+end
+
 """
     precompile_backend(backend)
 
@@ -157,6 +169,7 @@ end
 PrecompileTools.@compile_workload begin
     Base.invokelatest(_precompile_workload)
     Base.invokelatest(_buffered_workload)
+    Base.invokelatest(_sum_workload)
     # Reached by runtime dispatch from a caller whose `start` is not inferred.
     Base.invokelatest(_append_slot, nothing, [1.0], [1.0], 1)
     # So are these, from a caller that destructures an `add_var` it could not infer.
