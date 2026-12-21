@@ -568,7 +568,7 @@ struct ProdNode{I} <: AbstractNode
 end
 
 """
-    LazySum{F, R} <: AbstractNode
+    LazySum{F, R, U} <: AbstractNode
 
 A sum that has not been turned into terms: the function `f` giving term `j`, and the range
 `r` of `j`. `@add_con` and `@add_obj` write a `sum` this way, so that the expression's type
@@ -579,12 +579,18 @@ turned into the `SumNode` that [`exa_sum`](@ref) builds.
 In dynamic storage `r` is the range itself, so the type does not depend on the number of
 terms either. In concrete storage it is `Val(range)`, which `juliac --trim=safe` needs to
 infer the `SumNode`.
+
+`U` is the type inference gives a term. The sum is split only when that is one concrete
+type: terms whose type depends on the value of `j` (a data tuple indexed by it, `d.w[j]`)
+cannot share a block.
 """
-struct LazySum{F, R} <: AbstractNode
+struct LazySum{F, R, U} <: AbstractNode
     f::F
     r::R
 end
-@inline _lazy_sum(f::F, r::R) where {F, R} = LazySum{F, R}(f, r)
+@inline _lazy_sum(f::F, r::R) where {F, R} = LazySum{F, R, Base.promote_op(f, _sum_eltype(R))}(f, r)
+@inline _sum_eltype(::Type{Val{r}}) where {r} = eltype(r)
+@inline _sum_eltype(::Type{R}) where {R} = eltype(R)
 # the tree with every lazy sum turned into a `SumNode`
 @inline _unlazy(n) = n
 @inline _unlazy(n::LazySum) = _unlazy(exa_sum(n.f, n.r))

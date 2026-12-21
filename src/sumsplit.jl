@@ -36,7 +36,12 @@ Base.@assume_effects :foldable _has_sum(::Type{Node2{F, I1, I2}}) where {F, I1, 
 _has_sum(::Type) = false
 
 # is there a sum in the linear region below a node of this type?
-Base.@assume_effects :foldable _linsum(::Type{<:LazySum}) = true
+Base.@assume_effects :foldable _linsum(::Type{LazySum{F, R, U}}) where {F, R, U} =
+    _range_known(R) && isconcretetype(U)
+# a range that waits for an argument gives no terms before instantiation
+_range_known(::Type{<:AbstractArgNode}) = false
+_range_known(::Type{Val{r}}) where {r} = !(r isa AbstractArgNode)
+_range_known(::Type) = true
 Base.@assume_effects :foldable _linsum(::Type{SumNode{NTuple{N, U}}}) where {N, U} = true
 _linsum(::Type{SumNode{Tuple{}}}) = false
 Base.@assume_effects :foldable _linsum(::Type{Node1{typeof(-), I}}) where {I} = _linsum(I)
@@ -140,12 +145,32 @@ end
     return _append_all!(Base.tail(a), Base.tail(b))
 end
 
+# When are the (row, term) rows built? `_Now()`: when the block is added. `_Later()`:
+# when the core is instantiated, for a core that takes arguments, whose row iterators,
+# offsets and scalars may wait for them. Decided from the core's type.
+struct _Now end
+struct _Later end
+@inline _sum_when(c::ExaCore) = _sum_when(getfield(c, :nargs))
+@inline _sum_when(::Val{0}) = _Now()
+@inline _sum_when(nargs) = _Later()
+
 # can every group be hoisted?
-@inline _groups_ok(::Tuple{}) = Val(true)
-@inline _groups_ok(g::Tuple) = _groups_ok(Val(_hoistable(eltype(first(g)))), Base.tail(g))
-@inline _groups_ok(::Val{true}, rest) = _groups_ok(rest)
-@inline _groups_ok(::Val{false}, rest) = Val(false)
-Base.@assume_effects :foldable _hoistable(::Type{U}) where {U} = U <: AbstractNode && _mergeable(U)
+@inline _groups_ok(when, ::Tuple{}) = Val(true)
+@inline _groups_ok(when, g::Tuple) = _groups_ok(Val(_hoistable(when, eltype(first(g)))), when, Base.tail(g))
+@inline _groups_ok(::Val{true}, when, rest) = _groups_ok(when, rest)
+@inline _groups_ok(::Val{false}, when, rest) = Val(false)
+Base.@assume_effects :foldable _hoistable(::_Now, ::Type{U}) where {U} = U <: AbstractNode && _mergeable(U)
+# before instantiation a leaf may still be an `ArgLeaf`, which becomes a number
+Base.@assume_effects :foldable _hoistable(::_Later, ::Type{U}) where {U} = U <: AbstractNode && _mergeable_later(U)
+_mergeable_later(::Type{Node1{F, I}}) where {F, I} = _mergeable_later(I)
+_mergeable_later(::Type{Node2{F, I1, I2}}) where {F, I1, I2} = _mergeable_later(I1) && _mergeable_later(I2)
+_mergeable_later(::Type{Var{I}}) where {I} = _mergeable_later(I)
+_mergeable_later(::Type{ParameterNode{I}}) where {I} = _mergeable_later(I)
+_mergeable_later(::Type{DataIndexed{I, J}}) where {I, J} = _mergeable_later(I)
+_mergeable_later(::Type{<:ArgLeaf}) = true
+# a variable indexed by a number sits at an offset that may wait for an argument
+_mergeable_later(::Type{<:AbstractArgNode}) = true
+_mergeable_later(::Type{U}) where {U} = _mergeable(U)
 
 # the block of what is left of the row: the addends outside the sums
 @inline _rest_tree(::Type{T}, ::Tuple{}) where {T} = zero(T)
@@ -160,18 +185,39 @@ function _sum_rows(::Type{T}, group::Vector{U}, rows) where {T, U}
     return vec([(r, 0, 0, ivs[k], fvs[k], d) for (r, d) in enumerate(rows), k in eachindex(group)])
 end
 
-# Is the block over `pars` split? Decided from the types: a core that takes no
-# argument, with nothing deferred in it or in the iterator.
-@inline _sum_split(c::ExaCore, pars, ::Type{N}) where {N} = _sum_split(Val(_linsum(N)), getfield(c, :nargs), c, pars)
-@inline _sum_split(::Val{true}, ::Val{0}, c, pars) = _not(_anyarg(pars, c.ncon, c.nobj, c.nconaug, c.nnzg, c.nnzj, c.nnzh))
-@inline _sum_split(linear, nargs, c, pars) = Val(false)
-@inline _not(::Val{B}) where {B} = Val(!B)
+# Is the block split? Decided from the tree's type.
+@inline _sum_split(c::ExaCore, pars, ::Type{N}) where {N} = Val(_linsum(N))
+
+# ── a core that takes arguments ──────────────────────────────────────────────
+# The split is decided, and the blocks are added, when the constraint is, since
+# every later block's offsets count them. What waits for the arguments is the
+# data: the hoisted tree, whose leaves may still be `ArgLeaf`s, and the rows.
+
+"""
+    HoistLater{U, W} <: AbstractNode
+
+The tree of a block of summed terms in a core that takes arguments: one term `t`, to be
+hoisted (`_stree`, merge.jl) once `instantiate` has turned its `ArgLeaf`s into numbers.
+"""
+struct HoistLater{U, W} <: AbstractNode
+    t::U
+    w::W
+end
+@inline instantiate(n::HoistLater, a::Vararg{Any, N}) where {N} = first(_stree(n.w(instantiate(n.t, a...)), 0, 0))
+
+# the terms of a group, instantiated one by one
+struct _Terms{U}
+    v::Vector{U}
+end
+@inline instantiate(t::_Terms, a::Vararg{Any, N}) where {N} = _Terms([instantiate(u, a...) for u in t.v])
+# the rows, from the instantiated terms and row iterator
+@inline _sum_rows_later(w::_ToEltype{T}, terms::_Terms, pars) where {T} = _sum_rows(T, map(w, terms.v), collect(pars))
 
 # `add_con` for a tree with a sum in its linear region: the row's own block, then
 # one augmentation per group of terms
 @inline function _add_con_split(c::ExaCore{T}, tree, pars, dims, start, lcon, ucon, name, tag) where {T}
     groups = _each(_ToEltype{T}(), _terms(tree))
-    return _add_con_split(_groups_ok(groups), c, tree, groups, pars, dims, start, lcon, ucon, name, tag)
+    return _add_con_split(_groups_ok(_sum_when(c), groups), c, tree, groups, pars, dims, start, lcon, ucon, name, tag)
 end
 @inline function _add_con_split(::Val{false}, c::ExaCore{T}, tree, groups, pars, dims, start, lcon, ucon, name, tag) where {T}
     f = _block_simdfunction(c.cons, T, _unlazy_in(c.cons, tree), c.ncon, c.nnzj, c.nnzh)
@@ -181,22 +227,39 @@ end
     rest = _rest_tree(T, _rest(tree))
     f = _block_simdfunction(c.cons, T, rest, c.ncon, c.nnzj, c.nnzh)
     c, con = _add_con_route(c.cons, c, f, pars, dims, start, lcon, ucon, name, tag)
-    return _add_sum_augs(c, con, groups, collect(pars), tag), con
+    return _add_sum_augs(c, con, groups, _sum_source(_sum_when(c), pars), tag), con
 end
+# what the rows are built from: the row elements, or the iterator still to instantiate
+@inline _sum_source(::_Now, pars) = collect(pars)
+@inline _sum_source(::_Later, pars) = pars
 @inline _add_sum_augs(c::ExaCore, con, ::Tuple{}, rows, tag) = c
 @inline _add_sum_augs(c::ExaCore, con, groups::Tuple, rows, tag) =
-    _add_sum_augs(_add_sum_aug(c, con, first(groups), rows, tag), con, Base.tail(groups), rows, tag)
-function _add_sum_aug(c::ExaCore{T}, con, group::Vector, rows, tag) where {T}
+    _add_sum_augs(_add_sum_aug(_sum_when(c), c, con, first(groups), rows, tag), con, Base.tail(groups), rows, tag)
+function _add_sum_aug(::_Now, c::ExaCore{T}, con, group::Vector, rows, tag) where {T}
     tree = first(_stree(first(group), 0, 0))   # a group holds at least one term
     f = _block_simdfunction(c.cons, T, DataIndexed(DataSource(), 1) => tree, offset0(con, 0), c.nnzj, c.nnzh)
     c, _ = _add_aug_route(c.cons, c, f, _sum_rows(T, group, rows), _constraint_dims(con), tag)
     return c
 end
+function _add_sum_aug(::_Later, c::ExaCore{T}, con, group::Vector, pars, tag) where {T}
+    w = _ToEltype{T}()
+    head = DataIndexed(DataSource(), 1)
+    # The sparsity is that of a term as it is: hoisting keeps every leaf position.
+    p = _block_simdfunction(c.cons, T, head => first(group), offset0(con, 0), c.nnzj, c.nnzh)
+    f = SIMDFunction(head => HoistLater(first(group), w), p.comp1, p.comp2, p.o0, p.o1, p.o2, p.o1step, p.o2step)
+    nitr = length(pars) * length(group)
+    itr = ArgCall(_sum_rows_later, (w, _Terms(group), pars))
+    aug = ConstraintAugmentation(f, itr, c.nconaug, _constraint_dims(con), tag)
+    return ExaCore(
+        c; nconaug = c.nconaug + nitr, nnzj = c.nnzj + nitr * p.o1step, nnzh = c.nnzh + nitr * p.o2step,
+        cons = _prep(c.cons, aug),
+    )
+end
 
 # `add_obj` likewise; the handle returned is that of the first block added
 @inline function _add_obj_split(c::ExaCore{T}, tree, pars, name) where {T}
     groups = _each(_ToEltype{T}(), _terms(tree))
-    return _add_obj_split(_groups_ok(groups), c, tree, groups, pars, name)
+    return _add_obj_split(_groups_ok(_sum_when(c), groups), c, tree, groups, pars, name)
 end
 @inline function _add_obj_split(::Val{false}, c::ExaCore{T}, tree, groups, pars, name) where {T}
     f = _block_simdfunction(c.obj, T, _unlazy_in(c.obj, tree), c.nobj, c.nnzg, c.nnzh)
@@ -207,22 +270,34 @@ end
 end
 # every part of the body is under a sum: the first group's block carries the name
 @inline function _add_obj_rest(c::ExaCore{T}, ::Tuple{}, groups::Tuple, pars, name) where {T}
-    rows = collect(pars)
-    c, obj = _add_sum_obj(c, first(groups), rows, name)
+    rows = _sum_source(_sum_when(c), pars)
+    c, obj = _add_sum_obj(_sum_when(c), c, first(groups), rows, name)
     return _add_sum_objs(c, Base.tail(groups), rows), obj
 end
 @inline function _add_obj_rest(c::ExaCore{T}, rest::Tuple, groups::Tuple, pars, name) where {T}
     f = _block_simdfunction(c.obj, T, _rest_tree(T, rest), c.nobj, c.nnzg, c.nnzh)
     c, obj = _add_obj_route(c.obj, c, f, pars, name)
-    return _add_sum_objs(c, groups, collect(pars)), obj
+    return _add_sum_objs(c, groups, _sum_source(_sum_when(c), pars)), obj
 end
 @inline _add_sum_objs(c, ::Tuple{}, rows) = c
 @inline _add_sum_objs(c, groups::Tuple, rows) =
-    _add_sum_objs(first(_add_sum_obj(c, first(groups), rows, nothing)), Base.tail(groups), rows)
-function _add_sum_obj(c::ExaCore{T}, group::Vector, rows, name) where {T}
+    _add_sum_objs(first(_add_sum_obj(_sum_when(c), c, first(groups), rows, nothing)), Base.tail(groups), rows)
+function _add_sum_obj(::_Now, c::ExaCore{T}, group::Vector, rows, name) where {T}
     tree = first(_stree(first(group), 0, 0))
     f = _block_simdfunction(c.obj, T, tree, c.nobj, c.nnzg, c.nnzh)
     return _add_obj_route(c.obj, c, f, _sum_rows(T, group, rows), name)
+end
+function _add_sum_obj(::_Later, c::ExaCore{T}, group::Vector, pars, name) where {T}
+    w = _ToEltype{T}()
+    p = _block_simdfunction(c.obj, T, first(group), c.nobj, c.nnzg, c.nnzh)
+    f = SIMDFunction(HoistLater(first(group), w), p.comp1, p.comp2, p.o0, p.o1, p.o2, p.o1step, p.o2step)
+    nitr = length(pars) * length(group)
+    obj = Objective(f, ArgCall(_sum_rows_later, (w, _Terms(group), pars)))
+    core = ExaCore(
+        c; nobj = c.nobj + nitr, nnzg = c.nnzg + nitr * p.o1step, nnzh = c.nnzh + nitr * p.o2step,
+        obj = _prep(c.obj, obj), refs = add_refs(c.refs, name, obj),
+    )
+    return core, _user_handle(c.refs, obj)
 end
 
 _sum_range(::Val{r}) where {r} = r

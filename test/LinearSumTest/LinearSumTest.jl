@@ -85,8 +85,44 @@ function with_exa_sum(backend, concrete)
     return ExaModel(c), c
 end
 
+# A core that takes an argument: the rows, a variable's size, another's offset and a
+# coefficient all wait for it, and so do the (row, term) rows of the sums.
+function recipe(backend, concrete)
+    T = ExaModels.default_T(backend)
+    c, arg = ExaCore(T; backend, concrete, nargs = Val(1))
+    n = length(arg.data)
+    h = 1 / (n + 1)
+    @add_var(c, u, n; start = T(0.3))
+    @add_var(c, x, n + M; start = T(0.2))
+    @add_obj(c, x[d.i]^2 + h * sum(x[d.i + j]^2 for j in 1:M) for d in arg.data)
+    @add_con(
+        c, g, u[d.i] + x[d.i] - 2 * sum(sin(x[d.i + j]) * x[d.i] for j in 1:M) - h * sum(x[j] * u[d.i] for j in 1:3)
+            for d in arg.data; lcon = -1.0, ucon = 2.0,
+    )
+    @add_con(c, exp(sum(x[d.i + j] for j in 1:2)) - u[d.i] for d in arg.data)
+    return c
+end
+# the model that recipe gives for `n` rows, built directly and without splitting
+function recipe_reference(backend, n)
+    T = ExaModels.default_T(backend)
+    h = T(1 / (n + 1))
+    c = ExaCore(T; backend)
+    c, u = add_var(c, n; start = T(0.3))
+    c, x = add_var(c, n + M; start = T(0.2))
+    c, _ = add_obj(c, x[i]^2 + h * sum(x[i + j]^2 for j in 1:M) for i in 1:n)
+    c, _ = add_con(
+        c, u[i] + x[i] - 2 * sum(sin(x[i + j]) * x[i] for j in 1:M) - h * sum(x[j] * u[i] for j in 1:3) for i in 1:n;
+        lcon = -1.0, ucon = 2.0,
+    )
+    c, _ = add_con(c, exp(sum(x[i + j] for j in 1:2)) - u[i] for i in 1:n)
+    return ExaModel(c)
+end
+
 blocks(c, field) = collect(Any, getfield(c, field))
-sums(bs) = count(b -> occursin("SumNode", string(typeof(b))), bs)
+# how many blocks still hold a sum in their tree (read from the tree's type: the printed
+# form of a type hides it once PrettyPrintTest has enabled short type printing)
+tree(b) = (t = b.f.f; t isa Pair ? t.second : t)
+sums(bs) = count(b -> ExaModels._has_sum(typeof(tree(b))), bs)
 
 function runtests()
     @testset "Sums at a linear position ($(repr(backend)), concrete = $concrete)" for backend in BACKENDS,
@@ -107,6 +143,20 @@ function runtests()
         @test h isa ExaModels.Constraint && c.h === h
         @test o isa ExaModels.Objective && c.o === o
         @test length(g.itr) == N - 1
+
+        @testset "a core that takes an argument" begin
+            c = recipe(backend, concrete)
+            # the split is decided when the block is added: the constraint, its two sums,
+            # and the constraint whose sum is under `exp`
+            @test length(blocks(c, :cons)) == 4 && length(blocks(c, :obj)) == 2
+            for n in (4, 9)
+                m = ExaModel(c, (data = [(i = i,) for i in 1:n],))
+                @test all(
+                    isapprox(a, b; atol = tol, rtol = tol) for (a, b) in zip(matrices(recipe_reference(backend, n)), matrices(m))
+                )
+                @test sums(blocks(m, :cons)) == 1 && sums(blocks(m, :objs)) == 0
+            end
+        end
 
         @testset "exa_sum in the function API" begin
             me, ce = with_exa_sum(backend, concrete)
