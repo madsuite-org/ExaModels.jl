@@ -35,7 +35,7 @@ function reference(backend)
         c, x[i] + sum(sin(x[i + j]) * x[i] for j in 1:M) - 1 - sum(x[j]^2 for j in 1:3) / 2 for i in 2:N;
         lcon = -1.0, ucon = 2.0,
     )
-    c, _ = add_con(c, d.a * x[d.i] - sum(coef[j] * x[d.i + j]^j / T(factorial(j)) for j in 1:M) for d in data)
+    c, _ = add_con(c, d.a * x[d.i] - sum(coef[j] * x[d.i + j]^j / factorial(j) for j in 1:M) for d in data)
     c, _ = add_obj(c, sum(sum(x[i] * x[j + k] for k in 1:2) for j in 1:3) for i in 1:N)
     c, _ = add_con(c, sum(x[i + j] * x[l] for j in 1:2) for i in 1:3, l in 1:2)
     c, _ = add_con(c, exp(sum(x[i + j] for j in 1:2)) for i in 1:4)
@@ -56,7 +56,8 @@ function build(backend, concrete)
         lcon = -1.0, ucon = 2.0,
     )
     # the sum's variable used as a plain number: a function of it, and an index into an array
-    @add_con(c, h, d.a * x[d.i] - sum(coef[j] * x[d.i + j]^j / T(factorial(j)) for j in 1:M) for d in data)
+    # (nothing here that inference cannot type on Julia 1.10: a term of unknown type is not split)
+    @add_con(c, h, d.a * x[d.i] - sum(coef[j] * x[d.i + j]^j / factorial(j) for j in 1:M) for d in data)
     # every part of the body under a sum, a nested sum, a two-dimensional row iterator
     @add_obj(c, o, sum(sum(x[i] * x[j + k] for k in 1:2) for j in 1:3) for i in 1:N)
     @add_con(c, sum(x[i + j] * x[l] for j in 1:2) for i in 1:3, l in 1:2)
