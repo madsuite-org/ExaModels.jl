@@ -27,15 +27,16 @@ rows(T) = [(i = i, a = T(0.5i)) for i in 1:N]
 function reference(backend)
     T = ExaModels.default_T(backend)
     coef, data = coefficients(T), rows(T)
+    two, invfact = T(2), T[1 / factorial(j) for j in 1:M]
     c = ExaCore(T; backend)
     c, x = add_var(c, N + M; start = T[0.1 + 0.01i for i in 1:(N + M)])
     c, p = add_par(c, T[1.5, 2.5])
     c, _ = add_obj(c, x[i]^2 - 2 * sum(sin(x[i + j]) + p[1] * x[j] for j in 1:M) for i in 1:N)
     c, _ = add_con(
-        c, x[i] + sum(sin(x[i + j]) * x[i] for j in 1:M) - 1 - sum(x[j]^2 for j in 1:3) / 2 for i in 2:N;
+        c, x[i] + sum(sin(x[i + j]) * x[i] for j in 1:M) - 1 - sum(x[j]^2 for j in 1:3) / two for i in 2:N;
         lcon = -1.0, ucon = 2.0,
     )
-    c, _ = add_con(c, d.a * x[d.i] - sum(coef[j] * x[d.i + j]^j / factorial(j) for j in 1:M) for d in data)
+    c, _ = add_con(c, d.a * x[d.i] - sum(coef[j] * x[d.i + j]^j * invfact[j] for j in 1:M) for d in data)
     c, _ = add_obj(c, sum(sum(x[i] * x[j + k] for k in 1:2) for j in 1:3) for i in 1:N)
     c, _ = add_con(c, sum(x[i + j] * x[l] for j in 1:2) for i in 1:3, l in 1:2)
     c, _ = add_con(c, exp(sum(x[i + j] for j in 1:2)) for i in 1:4)
@@ -45,6 +46,7 @@ end
 function build(backend, concrete)
     T = ExaModels.default_T(backend)
     coef, data = coefficients(T), rows(T)
+    two, invfact = T(2), T[1 / factorial(j) for j in 1:M]
     c = ExaCore(T; backend, concrete)
     @add_var(c, x, N + M; start = T[0.1 + 0.01i for i in 1:(N + M)])
     @add_par(c, p, T[1.5, 2.5])
@@ -52,12 +54,14 @@ function build(backend, concrete)
     @add_obj(c, x[i]^2 - 2 * sum(sin(x[i + j]) + p[1] * x[j] for j in 1:M) for i in 1:N)
     # two sums in one row, one divided; bounds on the row
     @add_con(
-        c, g, x[i] + sum(sin(x[i + j]) * x[i] for j in 1:M) - 1 - sum(x[j]^2 for j in 1:3) / 2 for i in 2:N;
+        c, g, x[i] + sum(sin(x[i + j]) * x[i] for j in 1:M) - 1 - sum(x[j]^2 for j in 1:3) / two for i in 2:N;
         lcon = -1.0, ucon = 2.0,
     )
-    # the sum's variable used as a plain number: a function of it, and an index into an array
-    # (nothing here that inference cannot type on Julia 1.10: a term of unknown type is not split)
-    @add_con(c, h, d.a * x[d.i] - sum(coef[j] * x[d.i + j]^j / factorial(j) for j in 1:M) for d in data)
+    # the sum's variable used as a plain number: an exponent, and an index into two arrays.
+    # Divisors and coefficients have the model's element type: an `Int` divisor gives a
+    # `Float64` derivative, which a `Float32`-only device (Metal) cannot compile. And nothing
+    # here is beyond inference on Julia 1.10: a term of unknown type is not split.
+    @add_con(c, h, d.a * x[d.i] - sum(coef[j] * x[d.i + j]^j * invfact[j] for j in 1:M) for d in data)
     # every part of the body under a sum, a nested sum, a two-dimensional row iterator
     @add_obj(c, o, sum(sum(x[i] * x[j + k] for k in 1:2) for j in 1:3) for i in 1:N)
     @add_con(c, sum(x[i + j] * x[l] for j in 1:2) for i in 1:3, l in 1:2)
