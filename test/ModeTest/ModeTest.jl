@@ -126,7 +126,7 @@ function runtests()
     end
     @testset "NLPModelsJuMP with Mode" begin
         model = JuMP.Model(NLPModelsJuMP.Optimizer)
-        JuMP.set_attribute(model, "solver", Percival.PercivalSolver)
+        JuMP.set_attribute(model, "solver", Percival.percival)
         mode = ExaModels.Mode()
         JuMP.set_attribute(model, MOI.AutomaticDifferentiationBackend(), mode)
         JuMP.@variable(model, x, start = 0.5)
@@ -135,6 +135,18 @@ function runtests()
         @test JuMP.termination_status(model) == MOI.LOCALLY_SOLVED
         @test JuMP.value(x) ≈ 1.0 atol = 1.0e-4
         @test JuMP.objective_value(model) ≈ 0.0 atol = 1.0e-8
+    end
+    @testset "NLPModelsJuMP with Mode, maximization" begin
+        # NLPModelsJuMP solves `max f` as `min -f` and reports `f`.
+        model = JuMP.Model(NLPModelsJuMP.Optimizer)
+        JuMP.set_attribute(model, "solver", Percival.percival)
+        JuMP.set_attribute(model, MOI.AutomaticDifferentiationBackend(), ExaModels.Mode())
+        JuMP.@variable(model, 0 <= x <= 2, start = 0.5)
+        JuMP.@objective(model, Max, sin(x))
+        JuMP.optimize!(model)
+        @test JuMP.termination_status(model) == MOI.LOCALLY_SOLVED
+        @test JuMP.value(x) ≈ π / 2 atol = 1.0e-4
+        @test JuMP.objective_value(model) ≈ 1.0 atol = 1.0e-8
     end
     @testset "Mode requires identity variable order" begin
         x, y = MOI.VariableIndex(1), MOI.VariableIndex(2)

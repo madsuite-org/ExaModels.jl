@@ -16,6 +16,7 @@ const NLP_TEST_ARGUMENTS = [
     ("ac_power", "pglib_opf_case3_lmbd.m"),
     ("ac_power", "pglib_opf_case14_ieee.m"),
     ("trivialmax", 1), # Issue #518 in MadNLP
+    ("boundedmax", 1),
 ]
 
 const SOLVERS = [
@@ -24,7 +25,7 @@ const SOLVERS = [
     ("percival", (nlp; kwargs...) -> percival(nlp, kwargs...)),
 ]
 
-const EXCLUDE1 = [("ac_power", "percival"), ("struct_ac_power", "percival"), ("trivialmax", "percival")]
+const EXCLUDE1 = [("ac_power", "percival"), ("struct_ac_power", "percival"), ("trivialmax", "percival"), ("boundedmax", "percival")]
 
 include("luksan.jl")
 include("power.jl")
@@ -32,10 +33,19 @@ include("luksan_struct.jl")
 include("parameter_test.jl")
 include("subexpr_test.jl")
 include("trivialmax.jl")
+include("boundedmax.jl")
 include("feature_test.jl")
 include("conaug_test.jl")
 
+# `+1` when `m1` and `m2` have the same objective sense, `-1` when one of them
+# states a maximization `max f` as `min -f` (as `MathOptNLPModel` does since
+# NLPModelsJuMP 0.16). With `-1`, the objective, its derivatives, and every
+# multiplier of `m1` are those of `m2` negated, and the Hessian of the Lagrangian
+# satisfies `H1(x, y) = -H2(x, -y)`.
+_sense_sign(m1, m2) = m1.meta.minimize == m2.meta.minimize ? 1 : -1
+
 function test_nlp(m1, m2; full = false, tol = sol_tolerance(eltype(m1.meta.x0), eltype(m2.meta.x0)))
+    σ = _sense_sign(m1, m2)
     @testset "NLP meta tests" begin
         list = [:nvar, :ncon, :x0, :lvar, :uvar, :y0, :lcon, :ucon]
 
@@ -62,12 +72,12 @@ function test_nlp(m1, m2; full = false, tol = sol_tolerance(eltype(m1.meta.x0), 
         u = randn(eltype(m2.meta.x0), m2.meta.nvar)
         v = randn(eltype(m2.meta.x0), m2.meta.ncon)
 
-        @test NLPModels.obj(m1, x0) ≈ NLPModels.obj(m2, x0) atol = tol rtol = tol
+        @test NLPModels.obj(m1, x0) ≈ σ * NLPModels.obj(m2, x0) atol = tol rtol = tol
         @test NLPModels.cons(m1, x0) ≈ NLPModels.cons(m2, x0) atol = tol rtol = tol
-        @test NLPModels.grad(m1, x0) ≈ NLPModels.grad(m2, x0) atol = tol rtol = tol
+        @test NLPModels.grad(m1, x0) ≈ σ * NLPModels.grad(m2, x0) atol = tol rtol = tol
         @test NLPModels.jprod(m1, x0, u) ≈ NLPModels.jprod(m2, x0, u) atol = tol rtol = tol
         @test NLPModels.jtprod(m1, x0, v) ≈ NLPModels.jtprod(m2, x0, v) atol = tol rtol = tol
-        @test NLPModels.hprod(m1, x0, y0, u) ≈ NLPModels.hprod(m2, x0, y0, u) atol = tol rtol = tol
+        @test NLPModels.hprod(m1, x0, y0, u) ≈ σ * NLPModels.hprod(m2, x0, σ * y0, u) atol = tol rtol = tol
 
         if full
             jac_buffer1 = zeros(m1.meta.nnzj)
@@ -87,7 +97,8 @@ function test_nlp(m1, m2; full = false, tol = sol_tolerance(eltype(m1.meta.x0), 
             NLPModels.jac_coord!(m1, x0, jac_buffer1)
             NLPModels.jac_coord!(m2, x0, jac_buffer2)
             NLPModels.hess_coord!(m1, x0, y0, hess_buffer1)
-            NLPModels.hess_coord!(m2, x0, y0, hess_buffer2)
+            NLPModels.hess_coord!(m2, x0, σ * y0, hess_buffer2)
+            hess_buffer2 .*= σ
             NLPModels.jac_structure!(m1, jac_I_buffer1, jac_J_buffer1)
             NLPModels.jac_structure!(m2, jac_I_buffer2, jac_J_buffer2)
             NLPModels.hess_structure!(m1, hess_I_buffer1, hess_J_buffer1)
@@ -103,13 +114,17 @@ function test_nlp(m1, m2; full = false, tol = sol_tolerance(eltype(m1.meta.x0), 
     end
 end
 
-function test_nlp_solution(result1, result2; tol = sol_tolerance(eltype(result1.solution),eltype(result2.solution)))
+# `σ` is `_sense_sign` of the two models: the solutions agree, and the objective
+# and all multipliers agree up to `σ`.
+function test_nlp_solution(result1, result2, σ = 1; tol = sol_tolerance(eltype(result1.solution),eltype(result2.solution)))
 
     @testset "solution test" begin
         @test result1.status == result2.status
-        for field in [:solution, :multipliers, :multipliers_L, :multipliers_U]
+        @test result1.solution ≈ result2.solution atol = tol rtol = tol
+        @test result1.objective ≈ σ * result2.objective atol = tol rtol = tol
+        for field in [:multipliers, :multipliers_L, :multipliers_U]
             @testset "$field" begin
-                @test getfield(result1, field) ≈ getfield(result2, field) atol = tol rtol = tol
+                @test getfield(result1, field) ≈ σ * getfield(result2, field) atol = tol rtol = tol
             end
         end
     end
@@ -120,10 +135,13 @@ dual_ub(x) = has_upper_bound(x) ? dual(UpperBoundRef(x)) : 0.0
 
 function test_api(result1, vars1, cons1, vars2, cons2, minimize::Bool; tol = sol_tolerance(eltype(result1.solution)))
     @testset "API test" begin
+        # JuMP's duals and ExaModels' multipliers agree up to the objective sense,
+        # for the variable bounds as for the constraints below.
+        σ = minimize ? 1 : -1
         for (var1, var2) in zip(vars1, vars2)
             @test solution(result1, var1) ≈ [value(var) for var in var2] atol = tol rtol = tol
-            @test multipliers_L(result1, var1) ≈ [dual_lb(var) for var in var2] atol = tol rtol = tol
-            @test multipliers_U(result1, var1) ≈ [-dual_ub(var) for var in var2] atol = tol rtol = tol
+            @test multipliers_L(result1, var1) ≈ [σ * dual_lb(var) for var in var2] atol = tol rtol = tol
+            @test multipliers_U(result1, var1) ≈ [-σ * dual_ub(var) for var in var2] atol = tol rtol = tol
         end
         for (con1, con2) in zip(cons1, cons2)
             if minimize
@@ -146,8 +164,11 @@ function runtests()
                     jump_model = getfield(@__MODULE__, Symbol("_jump_$(name)_model"))
 
                     m0 = WrapperNLPModel(first(exa_model(nothing, args)))
-                    m2 = MathOptNLPModel(first(jump_model(nothing, args)))
+                    jm = first(jump_model(nothing, args))
+                    m2 = MathOptNLPModel(jm)
 
+                    # ExaModels keeps the sense of the problem as written.
+                    @test m0.meta.minimize == (objective_sense(jm) == MIN_SENSE)
                     test_nlp(m0, m2; full = false)
 
                     for (sname, solver) in SOLVERS
@@ -157,7 +178,7 @@ function runtests()
                         result2 = solver(m2)
 
                         @testset "$sname" begin
-                            test_nlp_solution(result1, result2)
+                            test_nlp_solution(result1, result2, _sense_sign(m0, m2))
                         end
                     end
                 end
