@@ -23,7 +23,7 @@ function test_subexpr_concrete_index_constant_term(backend)
     g = NLPModels.grad(m, m.meta.x0)
     gwant = [2 * (x0[2] + 1 + x0[i]) for i in 1:4]
     gwant[2] += sum(2 * (x0[2] + 1 + x0[i]) for i in 1:4)
-    @test Array(g) ≈ gwant
+    return @test Array(g) ≈ gwant
 end
 
 function test_subexpr_basic(backend)
@@ -64,7 +64,7 @@ function test_subexpr_basic(backend)
     x_vals = solution(result2, x2)
     return @test subexpr_vals ≈ x_vals .^ 2 atol = sol_tolerance(eltype(c1.x0)) rtol = sol_tolerance(eltype(c1.x0))
 end
- 
+
 """
 Test multi-dimensional subexpressions with automatic dimension inference.
 """
@@ -421,6 +421,85 @@ function test_subexpr_reduced_0based_nested(backend)
     return @test solution(result, x) ≈ ones(T + 1, N + 1) atol = sol_tolerance(eltype(c.x0)) rtol = sol_tolerance(eltype(c.x0))
 end
 
+# A symbolic index into an expression is used in place of its iterator's element,
+# which is right only where the element at index k is k (#293). Each allowed case
+# must agree with the same model written with the elements in the generator.
+function _symbolic_index_agrees(backend, sub, ref)
+    c = ExaCore(; backend)
+    c, x = add_var(c, 6; start = [1.0, 2.0, 3.0, 0.5, 1.5, 2.5])
+    m = ExaModel(sub(c, x))
+    r = ExaCore()
+    r, xr = add_var(r, 6; start = [1.0, 2.0, 3.0, 0.5, 1.5, 2.5])
+    mr = ExaModel(ref(r, xr))
+    @test NLPModels.obj(m, m.meta.x0) ≈ NLPModels.obj(mr, mr.meta.x0)
+    @test Array(NLPModels.grad(m, m.meta.x0)) ≈ NLPModels.grad(mr, mr.meta.x0)
+    return @test Array(NLPModels.cons(m, m.meta.x0)) ≈ NLPModels.cons(mr, mr.meta.x0)
+end
+
+function test_subexpr_symbolic_index(backend)
+    # a unit range starting at 0
+    _symbolic_index_agrees(
+        backend,
+        (c, x) -> begin
+            c, y = add_expr(c, x[k + 1]^2 for k in 0:3)
+            c, _ = add_obj(c, y[i] for i in 0:3)
+            first(add_con(c, y[i] * y[i + 1] for i in 0:2))
+        end,
+        (c, x) -> begin
+            c, _ = add_obj(c, x[k + 1]^2 for k in 0:3)
+            first(add_con(c, x[i + 1]^2 * x[i + 2]^2 for i in 0:2))
+        end,
+    )
+    # a product of unit ranges (the second from 0), and an array of index tuples
+    # (an array's axes count from 1)
+    for (itr, ks) in ((Iterators.product(1:3, 0:1), 0:1), ([(i, k) for i in 1:3, k in 1:2], 1:2))
+        k0, k1 = ks
+        _symbolic_index_agrees(
+            backend,
+            (c, x) -> begin
+                c, y = add_expr(c, x[i] * (k + 1) for (i, k) in itr)
+                c, _ = add_obj(c, y[i, k]^2 for i in 1:3, k in ks)
+                first(add_con(c, y[i, k1] - y[i, k0] for i in 1:3))
+            end,
+            (c, x) -> begin
+                c, _ = add_obj(c, (x[i] * (k + 1))^2 for i in 1:3, k in ks)
+                first(add_con(c, x[i] * (k1 + 1) - x[i] * (k0 + 1) for i in 1:3))
+            end,
+        )
+    end
+    # an array whose elements are their positions
+    _symbolic_index_agrees(
+        backend,
+        (c, x) -> begin
+            c, y = add_expr(c, sin(x[k]) for k in collect(1:4))
+            c, _ = add_obj(c, i * y[i] for i in 1:4)
+            first(add_con(c, y[i + 1] - y[i] for i in 1:3))
+        end,
+        (c, x) -> begin
+            c, _ = add_obj(c, i * sin(x[i]) for i in 1:4)
+            first(add_con(c, sin(x[i + 1]) - sin(x[i]) for i in 1:3))
+        end,
+    )
+
+    # the example from #293: refused, where it used to give x[i] for x[p[i]]
+    p = [3, 1, 2]
+    c = ExaCore(; backend)
+    c, x = add_var(c, 3; start = [1.0, 2.0, 3.0])
+    c, y = add_expr(c, x[p_i] for p_i in p)
+    @test_throws ArgumentError add_obj(c, i * y[i] for i in 1:3)
+    # integer indexing takes the element at that index
+    c, _ = add_obj(c, 100 * y[1] + 10 * y[2] + y[3] for _ in 1:1)
+    m = ExaModel(c)
+    @test NLPModels.obj(m, m.meta.x0) ≈ 100 * 3.0 + 10 * 1.0 + 2.0
+    @test Array(NLPModels.grad(m, m.meta.x0)) ≈ [10.0, 1.0, 100.0]
+
+    # a placeholder array has no elements until the recipe is instantiated
+    c, a = ExaCore(nargs = Val(1))
+    c, x = add_var(c, 3)
+    c, yp = add_expr(c, x[k] for k in a.p)
+    return @test_throws ArgumentError add_obj(c, yp[i] for i in 1:2)
+end
+
 """
 Run all subexpression tests.
 """
@@ -477,5 +556,8 @@ function test_subexpr(backend)
         test_subexpr_concrete_index_constant_term(backend)
     end
 
-end
+    return @testset "Subexpr symbolic index" begin
+        test_subexpr_symbolic_index(backend)
+    end
 
+end

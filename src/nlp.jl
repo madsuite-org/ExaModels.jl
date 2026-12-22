@@ -1187,6 +1187,7 @@ end
 @inline function Base.getindex(s::Expression, i)
     # Symbolic index case - the symbolic index IS the iterator element
     # No adjustment needed; the index is used directly in expression building
+    _check_positional(s)
     return _reindex(s.f, i)
 end
 @inline function Base.getindex(s::Expression, is::Vararg{I, N}) where {I <: Integer, N}
@@ -1199,7 +1200,35 @@ end
     # Symbolic indices case - the symbolic indices ARE the iterator elements
     # No adjustment needed; the indices are used directly in expression building
     @assert(length(is) == length(s.size), "Expression index dimension error")
+    _check_positional(s)
     return _reindex(s.f, is)
+end
+
+# A symbolic index is used in place of the iterator element, which is right only
+# when the element at index `k` is `k` itself, counting each axis from where
+# integer indexing counts it.
+@inline _check_positional(s::Expression) = _positional(s.size, s.iter) || throw(
+    ArgumentError(
+        "a symbolic index into this expression would be used in place of its " *
+            "iterator's element, but the element at index k is not k. Iterate the " *
+            "elements in the generator instead, as in `(x[p_i] for (i, p_i) in zip(1:n, p))`, " *
+            "or build the expression with `buffered = true`.",
+    ),
+)
+# Unit ranges and their products, and a recipe's placeholder range (`1:arg.N`, whose
+# axis is `length(collect(1:arg.N))`), are positional. Any other placeholder iterator
+# has no elements until instantiation, so it is refused; an array is checked.
+_positional(ns, iter) =
+    ns isa Tuple{Vararg{Union{UnitRange, ArgNode1{typeof(length), <:ArgNode1{typeof(collect), <:ArgNode2{Colon}}}}}} ||
+    _positional_iter(ns, iter)
+_positional_iter(ns, iter) = false
+function _positional_iter(ns, iter::AbstractArray)
+    starts = map(n -> n isa UnitRange ? first(n) : 1, ns)
+    for I in CartesianIndices(iter)
+        k = Tuple(I) .+ (starts .- 1)
+        iter[I] == (length(k) == 1 ? k[1] : k) || return false
+    end
+    return true
 end
 
 # BufferedExpression indexing - resolves to the θ slot holding the element's
@@ -2102,7 +2131,10 @@ _infer_subexpr_dims(itr) = (length(collect(itr)),)  # fallback
 
 Creates a subexpression from a `generator` and returns `(core, Expression)`.
 The expression is stored for direct substitution (inlining) when indexed — no auxiliary
-variables or constraints are added to the problem.
+variables or constraints are added to the problem. Indexing it with a symbolic index
+(`s[i]` inside a generator) requires the iterator's element at index `k` to be `k`
+itself, as for `1:n` or `[(i, k) for i in 1:N, k in 1:K]`; otherwise it throws an
+`ArgumentError`.
 
 ## Keyword Arguments
 - `name`: When given as `Val(:name)`, registers the subexpression in `core` for later retrieval as `core.name` or `model.name`. See [`@add_expr`](@ref) for the idiomatic named interface.
