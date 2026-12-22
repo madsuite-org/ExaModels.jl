@@ -168,7 +168,7 @@ function runtests()
         end
     end
 
-    @testset "the number of terms is in no type ($(repr(backend)))" for backend in BACKENDS
+    return @testset "the number of terms is in no type ($(repr(backend)))" for backend in BACKENDS
         # Models in dynamic storage that differ only in the number of terms have one type,
         # so the second compiles nothing that the first did not.
         T = ExaModels.default_T(backend)

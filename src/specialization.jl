@@ -107,8 +107,10 @@ end
 #   • Function names in call position
 #   • Array bases in indexing expressions  (`a` in `a[i]`)
 #   • Dot-access targets and quoted expressions
-function _wrap_free_symbols(expr, iter_vars::Set{Symbol},
-                            hoisted::Vector{Pair{Symbol,Any}} = Pair{Symbol,Any}[], sumref = _EXA_SUM_REF)
+function _wrap_free_symbols(
+        expr, iter_vars::Set{Symbol},
+        hoisted::Vector{Pair{Symbol, Any}} = Pair{Symbol, Any}[], sumref = _EXA_SUM_REF
+    )
     if !(expr isa Expr)
         # Number literals, Symbols, LineNumberNodes — return as-is.
         # Numbers will be handled by the AbstractNode * Real dispatch at
