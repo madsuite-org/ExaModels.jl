@@ -602,13 +602,7 @@ is known statically and destructuring stays inferable.
 # builder is recompiled for each one. `Vector{Any}` storage keeps the type
 # constant and defers the concrete tuple to a single `_materialize` call.
 @inline _prep(t::Tuple, x) = (x, t...)
-# not `pushfirst!(copy(v), x)`, which compiles a `pushfirst!` for every block type
-Base.@nospecializeinfer function _prep(v::Vector{Any}, @nospecialize(x))
-    out = Vector{Any}(undef, length(v) + 1)
-    out[1] = x
-    copyto!(out, 2, v, 1, length(v))
-    return out
-end
+@inline _prep(v::Vector{Any}, x) = pushfirst!(copy(v), x)
 
 @inline _materialize(t::Tuple) = t
 @inline _materialize(v::Vector{Any}) = (v...,)

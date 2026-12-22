@@ -577,8 +577,8 @@ end
     return (b, r...)
 end
 # Dynamic storage: compiled once per element type `T`, not once per block. The
-# family tests read the stored block's type parameters at run time, and the
-# append, which hoists the arriving tree, is a runtime call.
+# family tests read the stored block's types at run time, by field name, and
+# the append, which hoists the arriving tree, is a runtime call.
 Base.@nospecializeinfer function _smerge(
         ::Type{T}, @nospecialize(kind), cons::Vector{Any}, @nospecialize(f), @nospecialize(pars),
         @nospecialize(dims), @nospecialize(tag), @nospecialize(E::Type),
@@ -598,13 +598,14 @@ function _same_family_dyn(@nospecialize(b), @nospecialize(f), @nospecialize(E))
     (b isa Constraint || b isa Objective) || return false
     itr = getfield(b, :itr)
     itr isa _MergedItr || return false
-    # `D` is the fourth parameter of both merged iterators
-    return typeof(getfield(itr, :rep)) == typeof(f) && typeof(itr).parameters[4] == E
+    # the data type of a merged iterator's rows: the type of a `MergedRow`'s field `d`
+    return typeof(getfield(itr, :rep)) == typeof(f) && fieldtype(eltype(itr), :d) == E
 end
 _blocktag_dyn(@nospecialize(b)) = b isa Constraint ? getfield(b, :tag) : nothing
 # the callers have checked `_merge_itr_ok(pars)`, which is all `MergedRows` asks
+# (a segmented family takes one iterator type: the type of a `MergedSeg`'s field `itr`)
 _appendable_dyn(@nospecialize(itr), @nospecialize(pars)) =
-    itr isa SegmentedItr ? typeof(itr).parameters[5] === typeof(pars) : true
+    itr isa SegmentedItr ? fieldtype(eltype(getfield(itr, :segs)), :itr) === typeof(pars) : true
 @inline _appendable(m::SegmentedItr{K, S, T, D, I}, pars::I2) where {K, S, T, D, I, I2} = I === I2
 @inline _appendable(m::MergedRows, pars) = _merge_itr_ok(pars)
 @inline _appendable(m, pars) = false
