@@ -47,6 +47,17 @@ function shared_rows(backend)
     return ExaModel(c; prod = true)
 end
 
+# two blocks of one structure whose rows come from the data; on the host they are one family
+function shared_family(backend)
+    T = ExaModels.default_T(backend)
+    c = ExaCore(T; backend, concrete = Val(true))
+    c, x = add_var(c, 50; start = T[0.1 * i for i in 1:50])
+    for r in (3, 7)
+        c, _ = add_con(c, p[1] => sin(x[p[2]]) for p in [(1 + i % r, 1 + (i * r) % 50) for i in 1:900])
+    end
+    return ExaModel(c; prod = true)
+end
+
 rel(a, b) = maximum(abs.(a .- b) ./ (1 .+ abs.(b)); init = 0.0)
 
 # Jacobian and Hessian as sparse matrices
@@ -65,7 +76,10 @@ function matrices(m, x, y)
     return J, H
 end
 
+include("plans.jl")
+
 function runtests()
+    plans()
     ref = model(nothing)
     x = ref.meta.x0 .+ 0.01 .* sin.(1:ref.meta.nvar)
     y = cos.(1:ref.meta.ncon)
