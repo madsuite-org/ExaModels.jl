@@ -282,6 +282,31 @@ module ExaModelsCompilerTest
                 @test r.prefix == "rosen"
             end
 
+            # A bundle's runtime finds its artifacts in its own depot whatever JULIA_DEPOT_PATH
+            # holds: that variable replaces Julia's default depots, the bundle's among them, and
+            # BundleDepot puts the bundle's back. SpecialFunctions brings OpenSpecFun_jll, whose
+            # __init__ needs its artifact. The library is loaded in a fresh process, since a
+            # runtime that cannot initialize aborts the process rather than throwing.
+            @testset "a bundle needing an artifact loads with JULIA_DEPOT_PATH set elsewhere" begin
+                @eval Main import SpecialFunctions
+                erf = Base.invokelatest(getglobal, Base.invokelatest(getglobal, Main, :SpecialFunctions), :erf)
+                c = ExaCore(Float64; concrete = Val(true))
+                @add_var(c, x, 3; start = 0.5)
+                c, _ = Base.invokelatest(add_obj, c, erf(x[i])^2 for i in 1:3)
+                rs = Base.invokelatest(compile_library, joinpath(OUT, "sfdepot"), :sf => c; bundle = true)
+                script = """
+                using CNLPLib, NLPModels
+                ENV["JULIA_DEPOT_PATH"] = mktempdir()
+                m = CNLPLib.CNLPModel(CNLPLib.load(ARGS[1]); prefix = "sf")
+                print(NLPModels.obj(m, [0.1, 0.2, 0.3]))
+                """
+                cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script $(rs.libpath)`
+                out = IOBuffer()
+                ok = success(pipeline(cmd; stdout = out, stderr = devnull))
+                @test ok
+                ok && @test parse(Float64, String(take!(out))) ≈ sum(Base.invokelatest.(erf, [0.1, 0.2, 0.3]) .^ 2)
+            end
+
             lib = CNLPLib.load(r.libpath)
 
             @testset "instantiated at a size the compile never saw" begin
