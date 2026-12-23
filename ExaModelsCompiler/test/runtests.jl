@@ -1143,7 +1143,7 @@ module ExaModelsCompilerTest
                 if cuda
                     CUDA = Base.invokelatest(getglobal, Main, :CUDA)
                     il = Base.invokelatest
-                    d = il(CNLPLib.CNLPModel, lib; prefix = "orc", device = :cuda)
+                    d = il(CNLPLib.CNLPModel, lib; prefix = "orc", backend = il(CUDA.CUDABackend))
                     X = il(CUDA.CuArray, x)
                     @test il(NLPModels.obj, d, X) ≈ NLPModels.obj(ref, x)
                     @test il(Array, il(NLPModels.grad, d, X)) ≈ NLPModels.grad(ref, x)
@@ -1151,23 +1151,23 @@ module ExaModelsCompilerTest
                 end
             end
 
-            # The device tier sums in a fixed order: repeated obj / grad / cons calls on the same x
-            # give one result bit for bit, equal to the host callbacks of the same library. The model
-            # reaches every summation path: a large objective (the two-pass tree) with x[1] in every
-            # term (the gradient's Seg, about 2 slots per variable: one thread per segment), two rows
-            # augmented with N terms each (a block per segment), R rows augmented with 32 terms each
-            # (32 threads per segment) and N - 1 rows of one term (the in-place k_con path).
-            # `seg_path` is asserted for each, so a threshold change that moves a case off its path
-            # fails here. Needs CUDA, as the oracle testset above.
+            # The device tier and ExaModels' own GPU path sum by the same plans and kernel bodies
+            # (src/reductions.jl), so obj, grad and cons agree bit for bit, at every call. The model
+            # reaches every kind of sum: two objective blocks, x[1] in every term of one (a long
+            # gradient segment, and short ones), two rows augmented with N terms each (long rows), R
+            # rows augmented with 32 terms each (short rows), and a block with one term per row. The
+            # second x spreads the terms over many magnitudes, so another order would show. Needs
+            # CUDA, as the oracle testset above.
             if get(ENV, "EXAMODELSCOMPILER_TEST_CUDA", "") == "1"
-                @testset "device = :cuda, deterministic obj, grad and cons" begin
-                    @eval Main using CUDACore, GPUCompiler, CUDA
+                @testset "device = :cuda, obj, grad and cons equal ExaModels' bit for bit" begin
+                    @eval Main using CUDACore, GPUCompiler, CUDA, KernelAbstractions
                     il = Base.invokelatest
                     CUDA = il(getglobal, Main, :CUDA)
                     function dbuild(cn = ExaCore(nargs = Val(1)))
                         c, n = cn
                         @add_var(c, x, n; start = 1.0)
                         @add_obj(c, (x[i] - 2.0)^2 + 0.5 * x[1] * x[i] for i in 1:n)
+                        @add_obj(c, sin(x[i]) * x[i + 1] for i in 1:(n - 1))
                         @add_con(c, g, x[1] - x[2] for k in 1:2; lcon = -1.0e9, ucon = 1.0e9)
                         @add_con!(c, g, 1 => x[i]^2 / i for i in 1:n)
                         @add_con!(c, g, 2 => 1.0e3 * sin(x[i]) for i in 1:n)
@@ -1178,31 +1178,26 @@ module ExaModelsCompilerTest
                     end
                     N = 50_000
                     R = 500
-                    # the constraint blocks' row programs, as the library builds them, and their paths
-                    ref = ExaModel(dbuild(), N)
-                    paths = map(ref.cons) do b
-                        rows = [ExaModels.offset0(b.f, b.itr, i, ExaModels._constraint_dims(b)) for i in 1:length(b.itr)]
-                        allunique(rows) ? :direct : ExaModelsCompiler.seg_path(length(rows), length(unique(rows)))
-                    end
-                    @test count(==(:direct), paths) == 3
-                    @test count(==(:block), paths) == 2
-                    @test count(==(:warp), paths) == 1
-                    @test ExaModelsCompiler.seg_path(2N, N) == :thread     # the gradient: x[i] and x[1] per term
+                    # the model does have long and short rows
+                    plan = ExaModels.RowPlan(ExaModel(dbuild(), N).cons)
+                    @test any(b -> b !== nothing && length(b.gstart) > 2, plan.blocks)
+                    @test any(b -> b !== nothing && b.nshort == 32R, plan.blocks)
                     r = il(compile_library, joinpath(OUT, "det"), dbuild(), N; device = :cuda, bundle = true)
                     lib = CNLPLib.load(r.libpath)
-                    h = il(CNLPLib.CNLPModel, lib, N; prefix = r.prefix)
-                    d = il(CNLPLib.CNLPModel, lib, N; prefix = r.prefix, device = :cuda)
-                    x = 1.0 .+ sin.(1:N)
-                    X = il(CUDA.CuArray, x)
-                    o = [il(NLPModels.obj, d, X) for _ in 1:10]
-                    g = [il(Array, il(NLPModels.grad, d, X)) for _ in 1:10]
-                    cv = [il(Array, il(NLPModels.cons, d, X)) for _ in 1:10]
-                    @test length(unique(o)) == 1
-                    @test length(unique(g)) == 1
-                    @test length(unique(cv)) == 1
-                    @test o[1] ≈ NLPModels.obj(h, x) rtol = 1.0e-12
-                    @test g[1] ≈ NLPModels.grad(h, x) rtol = 1.0e-12
-                    @test cv[1] ≈ NLPModels.cons(h, x) rtol = 1.0e-12
+                    host = il(CNLPLib.CNLPModel, lib, N; prefix = r.prefix)
+                    device = il(CNLPLib.CNLPModel, lib, N; prefix = r.prefix, backend = il(CUDA.CUDABackend))
+                    own = il(ExaModel, il(dbuild, il(ExaCore; nargs = Val(1), backend = il(CUDA.CUDABackend))), N)
+                    same(a, b) = length(a) == length(b) && all(a .=== b)
+                    for x in (1.0 .+ sin.(1:N), [(-1)^i * exp(9 * sin(i)) for i in 1:N])
+                        X = il(CUDA.CuArray, x)
+                        for f in (NLPModels.obj, NLPModels.grad, NLPModels.cons)
+                            val(model, y) = (v = il(f, model, y); v isa Number ? [v] : il(Array, v))
+                            ref = val(own, X)
+                            @test all(same(val(device, X), ref) for _ in 1:5)
+                            @test all(same(val(own, X), ref) for _ in 1:5)
+                            @test ref ≈ val(host, x) rtol = 1.0e-10
+                        end
+                    end
                 end
             end
 

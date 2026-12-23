@@ -36,7 +36,6 @@ const WITNESS = 2
 @inline _bid() = Int(workgroupIdx().x)
 @inline _lid() = Int(workitemIdx().x)
 @inline _w(p::LP{T}, n::Int) where {T} = ROCDeviceArray{T, 1, AMDGPU.Device.AS.Global}((n,), p)
-Base.@propagate_inbounds _atomic_add!(a, i, v) = (AMDGPU.@atomic a[i] += v; nothing)
 @inline _shared_f64() = AMDGPU.@ROCStaticLocalArray(Float64, RANK1_SPAN, false)
 @inline _shared_i32() = AMDGPU.@ROCStaticLocalArray(Int32, RANK1_SPAN, false)
 @inline _sync() = AMDGPU.sync_workgroup()
