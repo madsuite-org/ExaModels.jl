@@ -66,7 +66,7 @@ function test_nlp(m1, m2; full = false, tol = sol_tolerance(eltype(m1.meta.x0), 
         end
     end
 
-    @testset "NLP callback tests" begin
+    return @testset "NLP callback tests" begin
         x0 = copy(m2.meta.x0)
         y0 = randn(eltype(m2.meta.x0), m2.meta.ncon)
         u = randn(eltype(m2.meta.x0), m2.meta.nvar)
@@ -116,9 +116,9 @@ end
 
 # `σ` is `_sense_sign` of the two models: the solutions agree, and the objective
 # and all multipliers agree up to `σ`.
-function test_nlp_solution(result1, result2, σ = 1; tol = sol_tolerance(eltype(result1.solution),eltype(result2.solution)))
+function test_nlp_solution(result1, result2, σ = 1; tol = sol_tolerance(eltype(result1.solution), eltype(result2.solution)))
 
-    @testset "solution test" begin
+    return @testset "solution test" begin
         @test result1.status == result2.status
         @test result1.solution ≈ result2.solution atol = tol rtol = tol
         @test result1.objective ≈ σ * result2.objective atol = tol rtol = tol
@@ -134,7 +134,7 @@ dual_lb(x) = has_lower_bound(x) ? dual(LowerBoundRef(x)) : 0.0
 dual_ub(x) = has_upper_bound(x) ? dual(UpperBoundRef(x)) : 0.0
 
 function test_api(result1, vars1, cons1, vars2, cons2, minimize::Bool; tol = sol_tolerance(eltype(result1.solution)))
-    @testset "API test" begin
+    return @testset "API test" begin
         # JuMP's duals and ExaModels' multipliers agree up to the objective sense,
         # for the variable bounds as for the constraints below.
         σ = minimize ? 1 : -1
@@ -154,7 +154,7 @@ function test_api(result1, vars1, cons1, vars2, cons2, minimize::Bool; tol = sol
 end
 
 function runtests()
-    @testset "NLP test" begin
+    return @testset "NLP test" begin
         # The JuMP comparisons build only host models, so they sit outside the
         # backend loop.
         BACKEND_TESTS_ONLY || @testset "Comparison to JuMP" begin
@@ -240,7 +240,7 @@ function runtests()
 end
 
 function __init__()
-    PowerModels.silence()
+    return PowerModels.silence()
 end
 
 
