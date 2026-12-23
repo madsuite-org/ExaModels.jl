@@ -389,6 +389,9 @@ struct SubexprKA{T, VT <: AbstractVector{T}, VI}
     hess_copy::SegCopy{VI, VT}
     hess_vals::VT                          # composed Hessian values (hprod scratch)
     hprod::SegProd{VI, VT}                     # Hv += hess_vals·v over the symmetric COO
+    jac_vals::VT                           # composed Jacobian values (jprod / jtprod scratch)
+    jprod::SegProd{VI, VT}                     # Jv[row] += jac_vals·v[col] over the COO
+    jtprod::SegProd{VI, VT}                    # Jtv[col] += jac_vals·v[row] over the COO
     # per stage (aligned with the stage tuple): the chunk plan of a sum stage's slots
     sumplans::Vector{SegPlan{VI, VT}}
 end
@@ -446,6 +449,9 @@ function ExaModels.build_subexpr_ka(
         cp(P.hess_copy),
         similar(x0, length(shess.rows)),
         pr(P.hprod),
+        similar(x0, length(sjac.rows)),
+        _seg_prod(x0, sjac.rows, collect(1:length(sjac.rows)), sjac.cols),
+        _seg_prod(x0, sjac.cols, collect(1:length(sjac.rows)), sjac.rows),
         SegPlan{VI, VT}[_sum_plan(x0, s) for s in stages_h],
     )
 end
@@ -635,6 +641,47 @@ function ExaModels.hprod!(
         obj_weight = one(eltype(x)),
     ) where {T, VT, E <: KAExtension{T, VT, Nothing}, V, P, O, C, S, R, SE, SJ, SH, SK <: SubexprKA}
     return _hprod_buffered!(m, x, y, v, Hv, T(obj_weight))
+end
+
+# Jacobian-vector products, as the host forms them (`_jprod_impl!`, nlp.jl): compose
+# the Jacobian values on the device, then run a COO product against them. Each call
+# costs one Jacobian evaluation and one segmented reduction over its nonzeros.
+function _jprod_buffered!(m, x, v, Jv)
+    backend = m.ext.backend
+    ska = m.ska
+    _jac_buffered!(m, x, ska.jac_vals)
+    fill!(Jv, zero(eltype(Jv)))
+    _run!(backend, ska.jprod, Jv, ska.jac_vals, v)
+    KernelAbstractions.synchronize(backend)
+    return Jv
+end
+function _jtprod_buffered!(m, x, v, Jtv)
+    backend = m.ext.backend
+    ska = m.ska
+    _jac_buffered!(m, x, ska.jac_vals)
+    fill!(Jtv, zero(eltype(Jtv)))
+    _run!(backend, ska.jtprod, Jtv, ska.jac_vals, v)
+    KernelAbstractions.synchronize(backend)
+    return Jtv
+end
+
+# jprod_nln! / jtprod_nln! for a device model with buffered subexpressions, restricted
+# like the `hprod!` methods above to an `ExaModel` whose `ska` is a `SubexprKA`.
+function ExaModels.jprod_nln!(
+        m::ExaModels.ExaModel{T, VT, E, V, P, O, C, S, R, SE, SJ, SH, SK},
+        x::AbstractVector,
+        v::AbstractVector,
+        Jv::AbstractVector,
+    ) where {T, VT, E <: KAExtension{T, VT, Nothing}, V, P, O, C, S, R, SE, SJ, SH, SK <: SubexprKA}
+    return _jprod_buffered!(m, x, v, Jv)
+end
+function ExaModels.jtprod_nln!(
+        m::ExaModels.ExaModel{T, VT, E, V, P, O, C, S, R, SE, SJ, SH, SK},
+        x::AbstractVector,
+        v::AbstractVector,
+        Jtv::AbstractVector,
+    ) where {T, VT, E <: KAExtension{T, VT, Nothing}, V, P, O, C, S, R, SE, SJ, SH, SK <: SubexprKA}
+    return _jtprod_buffered!(m, x, v, Jtv)
 end
 
 function _hess_buffered!(m, x, yv, hess, obj_weight)

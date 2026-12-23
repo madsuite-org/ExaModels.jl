@@ -138,9 +138,12 @@ c2 = ExaCore(concrete = Val(true))
 #     while buffered compilation cost is additive, and inlined evaluation
 #     recomputes each shared subexpression at every use site, while buffered
 #     evaluation computes it once. Buffered subexpressions work on GPU backends,
-#     including `hprod!`; `jprod_nln!` and `jtprod_nln!` are not available for
-#     them on device backends, while the sparse Jacobian and Hessian callbacks
-#     used by interior-point solvers are fully supported.
+#     including `jprod!`, `jtprod!` and `hprod!`. For a model with buffered
+#     subexpressions each of those products evaluates the Jacobian (or the
+#     Hessian) and multiplies it, with nothing cached between calls, so a Krylov
+#     method that calls them many times at one point pays for an evaluation each
+#     time; the sparse Jacobian and Hessian callbacks used by interior-point
+#     solvers have no such cost.
 #
 # !!! note "Block merging and the sparsity footprint"
 #     Constraint and objective blocks whose expression trees have the same

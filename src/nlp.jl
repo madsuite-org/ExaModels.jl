@@ -81,9 +81,11 @@ reference the slot through a shallow [`SubexprNode`](@ref) leaf.  This keeps
 compilation cost additive in the nesting depth of expression trees.
 
 Supports the NLPModels evaluation API through second order, including
-`hprod!`, on the host and on KernelAbstractions backends; `jprod_nln!` and
-`jtprod_nln!` are host-only for models with buffered subexpressions.  Not
-compatible with oracles or `ExaModel(c; prod = true)`.
+`jprod!`, `jtprod!` and `hprod!`, on the host and on KernelAbstractions
+backends. Each of those products evaluates the Jacobian (or the Hessian) and
+multiplies it; nothing is cached between calls. `ExaModel(c; prod = true)` is
+accepted and changes nothing for a model with buffered subexpressions.  Not
+compatible with oracles.
 """
 struct BufferedExpression{S, F, T}
     size::S
@@ -883,6 +885,13 @@ Returns an `ExaModel` object, which can be solved by nonlinear
 optimization solvers within `JuliaSmoothOptimizer` ecosystem, such as
 `NLPModelsIpopt` or `MadNLP`.
 
+`prod = true` builds what `jprod!`, `jtprod!` and `hprod!` need on a device backend; on the
+CPU they are always available. A model with buffered subexpressions
+(`add_expr(...; buffered = true)`) has them on every backend with or without the keyword,
+which changes nothing for it. There, each `jprod!` or `jtprod!` evaluates the Jacobian and
+each `hprod!` the Hessian, and nothing is kept between calls, so a method that calls them
+many times at one point pays for an evaluation each time.
+
 With `precompile = true`, the callbacks are compiled before the model is returned, so that the
 first call a solver or a benchmark makes spends no time compiling. On the CPU nothing is
 evaluated. On a device kernels compile only when they launch, so each callback is evaluated
@@ -970,9 +979,6 @@ function _model_from_core(
         constraint_bounds_analysis::Bool = true,
     ) where {T}
     c = _finalize_merged(c)
-    prod && !isempty(c.subexprs) && error(
-        "ExaModel(c; prod = true) is not yet supported with buffered subexpressions",
-    )
     sjac, resolved, localrows = _build_subexpr_jac(T, c.subexprs, c.cons, c.nnzj)
     shess = _build_subexpr_hess(T, c.subexprs, c.obj, c.cons, c.nnzh, localrows, resolved, length(c.θ))
     ska = build_subexpr_ka(c, sjac, shess, c.nvar, localrows)
@@ -1009,7 +1015,10 @@ function _model_from_core(
             minimize = c.minimize,
         ),
         NLPModels.Counters(),
-        build_extension(c; prod),
+        # A model with buffered subexpressions takes its products from the buffered
+        # pipeline, and the product helper describes the Jacobian and Hessian before the
+        # stages are resolved, so it is not built for one.
+        build_extension(c; prod = prod && isempty(c.subexprs)),
         c.tag,
         c.refs,
     )
