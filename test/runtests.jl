@@ -37,6 +37,7 @@ include("OracleTest/OracleTest.jl")
 include("SubexprTest/SubexprTest.jl")
 include("PrecompileTest/PrecompileTest.jl")
 include("ReductionTest/ReductionTest.jl")
+include("LinearSumTest/LinearSumTest.jl")
 include("ModeTest/ModeTest.jl")
 
 @testset verbose = true "ExaModels test" begin
@@ -90,6 +91,9 @@ include("ModeTest/ModeTest.jl")
 
     @info "Running Reduction Test"
     ReductionTest.runtests()
+
+    @info "Running Linear Sum Test"
+    LinearSumTest.runtests()
 
     @info "Running Subexpr Test"
     SubexprTest.runtests(

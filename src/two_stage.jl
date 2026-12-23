@@ -207,7 +207,7 @@ function add_con(
     gen = _get_generator(ns)
     dims = _get_con_dims(ns)
     gen = _adapt_gen(gen)
-    f = _block_simdfunction(c.cons, T, gen.f(DataSource()), c.ncon, c.nnzj, c.nnzh)
+    f = _block_simdfunction(c.cons, T, _unlazy_in(c.cons, gen.f(DataSource())), c.ncon, c.nnzj, c.nnzh)
     pars = gen.iter
 
     append!(c.backend, c.tag.con_scen, 0, length(pars))
@@ -236,7 +236,7 @@ function add_con(
     gen = _get_generator(ns)
     dims = _get_con_dims(ns)
     gen = _adapt_gen(gen)
-    f = _block_simdfunction(c.cons, T, gen.f(DataSource()), c.ncon, c.nnzj, c.nnzh)
+    f = _block_simdfunction(c.cons, T, _unlazy_in(c.cons, gen.f(DataSource())), c.ncon, c.nnzj, c.nnzh)
     pars = gen.iter
 
     nscen = c.tag.nscen

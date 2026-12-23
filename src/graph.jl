@@ -542,6 +542,15 @@ closure for type stability under `juliac --trim=safe`.
 In adjoint / second-adjoint mode the children are evaluated and folded via
 `reduce(+, …)` (or `reduce(*, …)` for [`ProdNode`](@ref)), reusing the existing
 registered `+` / `*` dispatch.  No dedicated adjoint node types are needed.
+
+A `SumNode` evaluated this way has code that grows with its number of children. A sum that
+the row depends on linearly, one with only `+`, `-`, and a `*` or `/` by something that
+holds no sum between it and the top of the expression, is therefore not kept inside it:
+`add_con` and `add_obj` add the rest of the expression as the block, and the terms as one
+more block over (row, term) pairs, an augmentation for a constraint. The values and
+derivatives are the same; a variable shared by several terms of a row gets one stored
+Jacobian entry per term. A sum under a nonlinear function keeps the node, and so does a
+core or a row iterator that waits for an argument.
 """
 struct SumNode{I} <: AbstractNode
     inners::I
@@ -557,6 +566,41 @@ Constructed by [`exa_prod`](@ref).  See [`SumNode`](@ref) for design notes.
 struct ProdNode{I} <: AbstractNode
     inners::I
 end
+
+"""
+    LazySum{F, R, U} <: AbstractNode
+
+A sum that has not been turned into terms: the function `f` giving term `j`, and the range
+`r` of `j`. `@add_con` and `@add_obj` write a `sum` this way, so that the expression's type
+does not hold one entry per term. When the block is added the sum is either split into a
+block of its own, term by term (a sum at a linear position, see [`SumNode`](@ref)), or
+turned into the `SumNode` that [`exa_sum`](@ref) builds.
+
+In dynamic storage `r` is the range itself, so the type does not depend on the number of
+terms either. In concrete storage it is `Val(range)`, which `juliac --trim=safe` needs to
+infer the `SumNode`.
+
+`U` is the type inference gives a term. The sum is split only when that is one concrete
+type: terms whose type depends on the value of `j` (a data tuple indexed by it, `d.w[j]`)
+cannot share a block.
+"""
+struct LazySum{F, R, U} <: AbstractNode
+    f::F
+    r::R
+end
+@inline _lazy_sum(f::F, r::R) where {F, R} = LazySum{F, R, Base.promote_op(f, _sum_eltype(R))}(f, r)
+@inline _sum_eltype(::Type{Val{r}}) where {r} = eltype(r)
+@inline _sum_eltype(::Type{R}) where {R} = eltype(R)
+# the tree with every lazy sum turned into a `SumNode`
+@inline _unlazy(n) = n
+@inline _unlazy(n::LazySum) = _unlazy(exa_sum(n.f, n.r))
+@inline _unlazy(n::Node1{F, I}) where {F, I} = (i = _unlazy(n.inner); Node1{F, typeof(i)}(i))
+@inline function _unlazy(n::Node2{F, I1, I2}) where {F, I1, I2}
+    i1, i2 = _unlazy(n.inner1), _unlazy(n.inner2)
+    return Node2{F, typeof(i1), typeof(i2)}(i1, i2)
+end
+@inline _unlazy(n::SumNode) = SumNode(map(_unlazy, n.inners))
+@inline _unlazy(n::ProdNode) = ProdNode(map(_unlazy, n.inners))
 
 # Substitution into a stored subexpression body (see `_reindex` above) must reach
 # every child; without these a sum or product inside an `Expression` kept the
