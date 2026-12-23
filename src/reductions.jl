@@ -213,3 +213,139 @@ function RowPlan(cons::Tuple, term_rows::F = _term_rows) where {F}
     blocks = cons isa _LongTuple ? Any[block(con) for con in Any[cons...]] : map(block, cons)
     return RowPlan(blocks, partial_rows, reset)
 end
+
+# ---- What one work item does ----------------------------------------------------
+#
+# The bodies of the kernels that follow the plans. A launch layer wraps each in its own
+# kernel: a `@kernel` in the KernelAbstractions extension, a plain function in
+# ExaModelsCompiler's device tier. The wrapper reads the indices and passes them in: `I`,
+# the work item in the launch; `g`, its workgroup; `l`, its position in the workgroup.
+
+# A body that sums over a workgroup also takes `mem`, an array of GROUPSIZE entries shared by
+# the workgroup, and `sync`, a function that is a barrier for it: the launch layer has them.
+
+"""
+    _group_sum(v, l, mem, sync)
+
+The sum of `v` over the `GROUPSIZE` work items of a workgroup; `l` is this work item. Every
+work item of the group has to call it. The upper half of the values is added to the lower
+half until one is left, so the order of the sum is fixed, on every backend.
+"""
+@inline function _group_sum(v, l, mem, sync)
+    @inbounds mem[l] = v
+    sync()
+    s = GROUPSIZE >> 1
+    while s > 0
+        if l <= s
+            @inbounds mem[l] += mem[l + s]
+        end
+        sync()
+        s >>= 1
+    end
+    return @inbounds mem[1]
+end
+
+# A segmented sum is given by an operation: `_segterm(op, t, args)` is term `t`, and
+# `_segput!(op, y, s, ptr, acc, args)` stores the sum `acc` of segment `s`.
+#
+# In a sorted coordinate list, entries are `(key, index)` for a gather and `((i, j), index)`
+# for a sparse product, with `args = (coord, V, x)`.
+struct _Gather end                          # y[key] += V[index]
+@inline _segterm(::_Gather, t, (coord, V, x)) = @inbounds V[coord[t][2]]
+@inline _segput!(::_Gather, y, s, ptr, acc, (coord, V, x)) = @inbounds y[coord[ptr[s]][1]] += acc
+struct _GatherIndex end                     # y[s] += V[index], as in coalescing duplicates
+@inline _segterm(::_GatherIndex, t, (coord, V, x)) = @inbounds V[coord[t][2]]
+@inline _segput!(::_GatherIndex, y, s, ptr, acc, args) = @inbounds y[s] += acc
+struct _RowSpmv end                         # y[i] += V * x[j]
+@inline _segterm(::_RowSpmv, t, (coord, V, x)) = @inbounds V[coord[t][2]] * x[coord[t][1][2]]
+@inline _segput!(::_RowSpmv, y, s, ptr, acc, (coord, V, x)) = @inbounds y[coord[ptr[s]][1][1]] += acc
+struct _ColSpmv end                         # y[j] += V * x[i]
+@inline _segterm(::_ColSpmv, t, (coord, V, x)) = @inbounds V[coord[t][2]] * x[coord[t][1][1]]
+@inline _segput!(::_ColSpmv, y, s, ptr, acc, (coord, V, x)) = @inbounds y[coord[ptr[s]][1][2]] += acc
+struct _ColSySpmv end                       # y[j] += V * x[i], off-diagonal entries only
+@inline function _segterm(::_ColSySpmv, t, (coord, V, x))
+    @inbounds c = coord[t]
+    return @inbounds c[1][1] != c[1][2] ? V[c[2]] * x[c[1][1]] : zero(eltype(V))
+end
+@inline _segput!(::_ColSySpmv, y, s, ptr, acc, (coord, V, x)) = @inbounds y[coord[ptr[s]][1][2]] += acc
+
+# short segments: one work item each
+@inline function _seg_short!(y, op, ptr, short, args, I)
+    @inbounds s = short[I]
+    acc = zero(eltype(y))
+    @inbounds for t in ptr[s]:(ptr[s + 1] - 1)
+        acc += _segterm(op, t, args)
+    end
+    _segput!(op, y, s, ptr, acc, args)
+    return nothing
+end
+# long segments: one workgroup per range, then one work item per segment
+@inline function _seg_range!(partial, op, gstart, gstop, args, g, l, mem, sync)
+    acc = zero(eltype(partial))
+    @inbounds for t in (gstart[g] + l - 1):GROUPSIZE:gstop[g]
+        acc += _segterm(op, t, args)
+    end
+    res = _group_sum(acc, l, mem, sync)
+    l == 1 && (@inbounds partial[g] = res)
+    return nothing
+end
+@inline function _seg_finish!(y, op, ptr, long, kptr, partial, args, I)
+    acc = zero(eltype(y))
+    @inbounds for k in kptr[I]:(kptr[I + 1] - 1)
+        acc += partial[k]
+    end
+    @inbounds _segput!(op, y, long[I], ptr, acc, args)
+    return nothing
+end
+
+# the objective: one workgroup per GROUPSIZE terms, then one workgroup over all partial sums
+@inline function _obj_range!(partial, f, itr, x, θ, n, poff, I, g, l, mem, sync)
+    v = zero(eltype(partial))
+    I <= n && (@inbounds v = f(itr[I], x, θ))
+    res = _group_sum(v, l, mem, sync)
+    l == 1 && (@inbounds partial[poff + g] = res)
+    return nothing
+end
+@inline function _obj_finish!(out, partial, n, l, mem, sync)
+    acc = zero(eltype(partial))
+    @inbounds for k in l:GROUPSIZE:n
+        acc += partial[k]
+    end
+    res = _group_sum(acc, l, mem, sync)
+    l == 1 && (@inbounds out[1] = res)
+    return nothing
+end
+
+# constraint rows with one term each
+@inline function _con_row!(y, f, itr, x, θ, dims, I)
+    @inbounds y[offset0(f, itr, I, dims)] = f(itr[I], x, θ)
+    return nothing
+end
+# rows with several terms. `_rowterm(op, f, el, args)` is the term of element `el`:
+struct _RowValue end                        # its value
+@inline _rowterm(::_RowValue, f, el, (x, θ)) = f(el, x, θ)
+@inline function _row_short!(partial, op, f, itr, perm, args, poff, I)
+    @inbounds partial[poff + I] = _rowterm(op, f, itr[perm[I]], args)
+    return nothing
+end
+@inline function _row_range!(partial, op, f, itr, perm, gstart, gstop, args, poff, g, l, mem, sync)
+    acc = zero(eltype(partial))
+    @inbounds for t in (gstart[g] + l - 1):GROUPSIZE:gstop[g]
+        acc += _rowterm(op, f, itr[perm[t]], args)
+    end
+    res = _group_sum(acc, l, mem, sync)
+    l == 1 && (@inbounds partial[poff + g] = res)
+    return nothing
+end
+@inline function _row_reset!(y, rows, I)
+    @inbounds y[rows[I]] = zero(eltype(y))
+    return nothing
+end
+@inline function _row_finish!(y, partial, perm, ptr, rows, I)
+    acc = zero(eltype(y))
+    @inbounds for k in ptr[I]:(ptr[I + 1] - 1)
+        acc += partial[perm[k]]
+    end
+    @inbounds y[rows[I]] += acc
+    return nothing
+end
