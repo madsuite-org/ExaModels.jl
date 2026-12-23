@@ -186,6 +186,32 @@ end
 # Device comparisons: a Float32 backend (Metal) gets the Float32 AD tolerance.
 _dev_rtol(m) = eltype(m.meta.x0) === Float32 ? 1.0e-4 : 1.0e-13
 
+# `jprod!` and `jtprod!` of `m` at `xd` against the dense Jacobian `J`: a direction
+# with no symmetry, and every row and column through unit vectors, so that a
+# transposed or mis-indexed product cannot pass.
+function _test_jac_products(m, xd, J; rtol)
+    nc, nv = size(J)
+    vh = [sin(1.3k) + 0.2 for k in 1:nv]
+    wh = [cos(0.7k) - 0.4 for k in 1:nc]
+    Jv = fill!(similar(xd, nc), 0)
+    Jtw = fill!(similar(xd, nv), 0)
+    NLPModels.jprod!(m, xd, copyto!(similar(xd, nv), vh), Jv)
+    @test Array(Jv) ≈ J * vh rtol = rtol
+    NLPModels.jtprod!(m, xd, copyto!(similar(xd, nc), wh), Jtw)
+    @test Array(Jtw) ≈ J' * wh rtol = rtol
+    for i in 1:nc
+        e = copyto!(similar(xd, nc), [k == i ? 1 : 0 for k in 1:nc])
+        NLPModels.jtprod!(m, xd, e, Jtw)
+        @test Array(Jtw) ≈ J[i, :] rtol = rtol atol = rtol
+    end
+    for j in 1:nv
+        e = copyto!(similar(xd, nv), [k == j ? 1 : 0 for k in 1:nv])
+        NLPModels.jprod!(m, xd, e, Jv)
+        @test Array(Jv) ≈ J[:, j] rtol = rtol atol = rtol
+    end
+    return nothing
+end
+
 # Device model `m1` against the host model `m0` of the same problem, every
 # evaluation entry point through second order.
 function _device_vs_host(m0, m1, xh, yh; obj_weight = 0.7)
@@ -214,6 +240,7 @@ function _device_vs_host(m0, m1, xh, yh; obj_weight = 0.7)
         J1[i, j] += v
     end
     @test J1 ≈ _dense_jac(m0, xh) rtol = tol
+    _test_jac_products(m1, xd, _dense_jac(m0, xh); rtol = 10tol)
     hr = zeros(Int, m1.meta.nnzh)
     hc = zeros(Int, m1.meta.nnzh)
     NLPModels.hess_structure!(m1, hr, hc)
@@ -278,6 +305,7 @@ function _device_tests(backend)
         J1[i, j] += v
     end
     @test J1 ≈ _dense_jac(m0, xh) rtol = tol
+    _test_jac_products(m1, xd, _dense_jac(m0, xh); rtol = 10tol)
 
     yh = [cos(2i) for i in 1:8]
     yd = copyto!(similar(m1.meta.x0, 8), yh)
@@ -324,6 +352,66 @@ function _device_tests(backend)
     NLPModels.hprod!(m3, xh, pvh, hp3)
     NLPModels.hprod!(m2, xd, pvd, hp2)
     return @test Array(hp2) ≈ hp3 rtol = tol
+end
+
+# Issue #410: a model with a buffered subexpression had no `jprod!` / `jtprod!` on a
+# device backend. The products are checked against the host model's dense Jacobian,
+# with and without `prod = true`.
+function _device_jac_products(backend)
+    function build(bk; kwargs...)
+        T = ExaModels.default_T(bk)
+        data = [(i = k, a = T(k)) for k in 1:3]
+        c = ExaCore(T; backend = bk)
+        c, x = add_var(c, 3; start = one(T))
+        c, e = add_expr(c, (d.a * x[d.i]^2 for d in data); buffered = true)
+        c, _ = add_con(c, (e[d.i] for d in data))
+        return ExaModel(c; kwargs...)
+    end
+    m0 = build(nothing)
+    xh = [1.0, 1.0, 1.0]
+    @test NLPModels.jtprod(m0, xh, ones(3)) ≈ [2.0, 4.0, 6.0]
+    for m1 in (build(backend), build(backend; prod = true))
+        tol = _dev_rtol(m1)
+        xd = copyto!(similar(m1.meta.x0, 3), xh)
+        w = fill!(similar(m1.meta.x0, 3), 1)
+        @test Array(NLPModels.jtprod!(m1, xd, w, similar(xd))) ≈ [2.0, 4.0, 6.0] rtol = tol
+        _test_jac_products(m1, xd, _dense_jac(m0, xh); rtol = 10tol)
+        xh2 = [0.3, -1.7, 2.2]
+        _test_jac_products(m1, copyto!(similar(xd), xh2), _dense_jac(m0, xh2); rtol = 10tol)
+    end
+    return nothing
+end
+
+# A buffered model with a fixed variable, solved with MadNLP's `MakeParameter`
+# treatment, which calls `jtprod!` after the solve to recover the multipliers of the
+# fixed variables. Status, solution and those multipliers must match the host solve.
+function _device_fixed_variable_solve(backend)
+    # MadNLP's default (host) linear algebra needs the model's arrays on the host, so the
+    # solve runs on the CPU backend; the products themselves are checked on every backend.
+    backend isa CPU || return nothing
+    function build(bk)
+        T = ExaModels.default_T(bk)
+        c = ExaCore(T; backend = bk)
+        c, x = add_var(c, 4; start = T(0.5), lvar = T[-2, 1.5, -2, -2], uvar = T[2, 1.5, 2, 2])
+        c, s = add_expr(c, (x[i]^2 + x[i + 1] for i in 1:3); buffered = true)
+        c, _ = add_obj(c, ((s[i] - 1)^2 + x[i]^2 for i in 1:3))
+        c, _ = add_con(c, (s[i] + x[i] for i in 1:3); lcon = T(-1), ucon = T(4))
+        return ExaModel(c)
+    end
+    opts = (; print_level = MadNLP.ERROR, fixed_variable_treatment = MadNLP.MakeParameter)
+    m0, m1 = build(nothing), build(backend)
+    tol = eltype(m1.meta.x0) === Float32 ? 1.0e-3 : 1.0e-6
+    r0 = madnlp(m0; opts...)
+    r1 = madnlp(m1; opts...)
+    @test r0.status == MadNLP.SOLVE_SUCCEEDED
+    @test r1.status == r0.status
+    @test Array(r1.solution) ≈ r0.solution rtol = tol
+    @test Array(r1.solution)[2] ≈ 1.5
+    # the fixed variable's bound multipliers come from the `jtprod!` call
+    @test abs(r0.multipliers_L[2] - r0.multipliers_U[2]) > 1.0e-3
+    @test Array(r1.multipliers_L)[2] - Array(r1.multipliers_U)[2] ≈ r0.multipliers_L[2] - r0.multipliers_U[2] rtol = tol
+    @test Array(r1.multipliers) ≈ r0.multipliers rtol = tol atol = tol
+    return nothing
 end
 
 function runtests(; backends = Any[CPU()])
@@ -631,12 +719,17 @@ function runtests(; backends = Any[CPU()])
         @test m.sb isa BufferedExpression
         @test NLPModels.obj(m, ones(4)) ≈ 12.0 rtol = 1.0e-14  # 3 terms, (1+1)^2 each
 
-        # prod = true is refused with buffered subexpressions
+        # prod = true is accepted with buffered subexpressions and changes nothing:
+        # the products come from the buffered pipeline either way
         cp = ExaCore(concrete = Val(true))
         cp, xp = add_var(cp, 3)
         cp, sp = add_expr(cp, (xp[i]^2 for i in 1:2); buffered = true)
         cp, _ = add_obj(cp, (sp[i] for i in 1:2))
-        @test_throws ErrorException ExaModel(cp; prod = true)
+        cp, _ = add_con(cp, (sp[i] * xp[i + 1] for i in 1:2))
+        mp0, mp1 = ExaModel(cp), ExaModel(cp; prod = true)
+        @test typeof(mp1) === typeof(mp0)
+        xp0 = [0.4, -1.1, 0.8]
+        _test_jac_products(mp1, xp0, _dense_jac(mp0, xp0); rtol = 1.0e-12)
     end
 
     # End-to-end: a real solver consumes the buffered callbacks; identical
@@ -930,6 +1023,12 @@ function runtests(; backends = Any[CPU()])
             _device_tests(backend)
             _device_merged_plus_buffered(backend)
             _device_augmented_con_buffered(backend)
+        end
+        @testset "Buffered Jacobian products (device: $backend)" begin
+            _device_jac_products(backend)
+        end
+        @testset "Buffered model with a fixed variable, solved (device: $backend)" begin
+            _device_fixed_variable_solve(backend)
         end
         @testset "add_expr! (device: $backend)" begin
             _device_vs_host(
