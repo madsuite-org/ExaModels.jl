@@ -128,6 +128,28 @@ function _buffered_workload(n = 4)
     return precompile_callbacks(ExaModel(c))
 end
 
+# The macros run when a model's code is lowered, before any of it is compiled, so their
+# expansion code is stored by expanding each call form here.
+function _macro_workload()
+    for ex in (
+            :(@add_var(c, x, n; lvar = -1.0, uvar = 1.0)),
+            :(@add_var(c, n; start = 1.0)),
+            :(@add_par(c, p, v)),
+            :(@add_par(c, v)),
+            :(@add_obj(c, x[i]^2 for i in 1:n)),
+            :(@add_obj(c, o, d.a * x[d.i]^2 + d.a for d in data)),
+            :(@add_con(c, x[i] + x[i + 1] for i in 1:n)),
+            :(@add_con(c, g, x[d.i] * sin(x[d.i + 1] - p[d.i]) + d.a for d in data; lcon = -1.0, ucon = 1.0)),
+            :(@add_con!(c, g, d.i => x[d.i]^2 for d in data)),
+            :(@add_con!(c, g[d.i] += x[d.i] for d in data)),
+            :(@add_expr(c, s, x[i] * p[i] for i in 1:n)),
+            :(@add_expr(c, x[i] * p[i] for i in 1:n)),
+        )
+        macroexpand(@__MODULE__, ex)
+    end
+    return nothing
+end
+
 """
     precompile_backend(backend)
 
@@ -157,6 +179,7 @@ end
 PrecompileTools.@compile_workload begin
     Base.invokelatest(_precompile_workload)
     Base.invokelatest(_buffered_workload)
+    Base.invokelatest(_macro_workload)
     # Reached by runtime dispatch from a caller whose `start` is not inferred.
     Base.invokelatest(_append_slot, nothing, [1.0], [1.0], 1)
     # So are these, from a caller that destructures an `add_var` it could not infer.

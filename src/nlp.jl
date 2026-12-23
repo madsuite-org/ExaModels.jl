@@ -1474,13 +1474,15 @@ end
 # Vector storage: copy (the previous core must stay valid, like `_prep`),
 # replace-or-append so a repeated name overwrites, matching NamedTuple splat.
 add_refs(refs::ErasedRefs, ::Val{N}, var) where {N} = ErasedRefs(add_refs(refs.v, Val(N), var))
-function add_refs(refs::Vector{Pair{Symbol, Any}}, ::Val{N}, var) where {N}
+add_refs(refs::Vector{Pair{Symbol, Any}}, ::Val{N}, @nospecialize(var)) where {N} = _add_ref(refs, N, var)
+# compiled once: not specialized on the name or on the block
+Base.@nospecializeinfer function _add_ref(refs::Vector{Pair{Symbol, Any}}, N::Symbol, @nospecialize(var))
     out = copy(refs)
     i = findfirst(p -> p.first === N, out)
     if i === nothing
-        push!(out, N => var)
+        push!(out, Pair{Symbol, Any}(N, var))
     else
-        out[i] = N => var
+        out[i] = Pair{Symbol, Any}(N, var)
     end
     return out
 end
@@ -1817,16 +1819,24 @@ end
 # as for constraints (see `_add_con_route`): specialized in concrete storage,
 # compiled once in dynamic storage, one body
 @inline _add_obj_route(::Tuple, c, f, pars, name) = _add_obj(c, f, pars, name)
-Base.@nospecializeinfer _add_obj_route(::Vector{Any}, c, @nospecialize(f), pars, name) =
-    @inline _add_obj_body(c, f, pars, name)
-_add_obj(c, f, pars, name = nothing) = _add_obj_body(c, f, pars, name)
-@inline function _add_obj_body(c, f, pars, name)
-    nitr = length(pars)
+@inline function _add_obj_route(::Vector{Any}, c, f, pars, name)
+    core, h = _add_obj_dyn(c, f, pars, length(pars), name)
+    return _same_core(_core_changes(c, pars), c, core), h
+end
+# The row count comes from the caller, which knows the iterator's type: `length` on an
+# iterator of unknown type is a runtime call that a package image cannot hold for Base's
+# own ranges on Julia 1.10.
+Base.@nospecializeinfer _add_obj_dyn(
+    c, @nospecialize(f), @nospecialize(pars), @nospecialize(nitr), @nospecialize(name),
+) =
+    @inline _add_obj_body(c, f, pars, nitr, name)
+_add_obj(c, f, pars, name = nothing) = _add_obj_body(c, f, pars, length(pars), name)
+@inline function _add_obj_body(c, f, pars, nitr, name)
     nobj = c.nobj + nitr
     obj = Objective(f, _add_time_iter(pars, c.backend))
     # merged into a family, the per-row gradient/Hessian nnz steps come back from
     # the merge (the merged tree's footprint is its own); otherwise stored plain
-    m = _merge_obj(c, f, pars)
+    m = _merge_obj_via(c.obj, c, f, pars)
     objs, s1, s2 = m === nothing ? (_prep(c.obj, obj), f.o1step, f.o2step) : m
     core = ExaCore(
         c; nobj = nobj, nnzg = c.nnzg + nitr * s1, nnzh = c.nnzh + nitr * s2,
@@ -1954,25 +1964,59 @@ end
 # same body.
 @inline _add_con_route(::Tuple, c, f, pars, dims, start, lcon, ucon, name, tag) =
     _add_con(c, f, pars, dims, start, lcon, ucon, name, tag)
-Base.@nospecializeinfer _add_con_route(
-    ::Vector{Any}, c, @nospecialize(f), pars, dims, @nospecialize(start), @nospecialize(lcon),
-    @nospecialize(ucon), name, tag,
+@inline function _add_con_route(::Vector{Any}, c, f, pars, dims, start, lcon, ucon, name, tag)
+    core, h = _add_con_dyn(c, f, pars, length(pars), dims, start, lcon, ucon, name, tag)
+    return _same_core(_core_changes(c, pars, start, lcon, ucon), c, core), h
+end
+Base.@nospecializeinfer _add_con_dyn(
+    c, @nospecialize(f), @nospecialize(pars), @nospecialize(nitr), @nospecialize(dims), @nospecialize(start),
+    @nospecialize(lcon), @nospecialize(ucon), @nospecialize(name), @nospecialize(tag),
 ) =
-    @inline _add_con_body(c, f, pars, dims, start, lcon, ucon, name, tag)
+    @inline _add_con_body(c, f, pars, nitr, dims, start, lcon, ucon, name, tag)
 @inline _add_aug_route(::Tuple, c, f, pars, dims, tag) = _add_con!(c, f, pars, dims, tag)
-Base.@nospecializeinfer _add_aug_route(::Vector{Any}, c, @nospecialize(f), pars, dims, tag) =
-    @inline _add_aug_body(c, f, pars, dims, tag)
+@inline function _add_aug_route(::Vector{Any}, c, f, pars, dims, tag)
+    core, h = _add_aug_dyn(c, f, pars, length(pars), dims, tag)
+    return _same_core(_core_changes(c, pars), c, core), h
+end
+Base.@nospecializeinfer _add_aug_dyn(
+    c, @nospecialize(f), @nospecialize(pars), @nospecialize(nitr), @nospecialize(dims), @nospecialize(tag),
+) =
+    @inline _add_aug_body(c, f, pars, nitr, dims, tag)
+
+# In dynamic storage a block's function is not known to inference (see
+# `_simdfunction_dyn`), so the core the add bodies return is inferred as abstract,
+# and a model builder that threads the core through many adds is then inferred
+# against an abstract core at every later add. The core's type does not change
+# across an add in dynamic storage (the block lists are `Vector{Any}`) unless
+# something deferred enters it: an iterator, a start or a bound that waits for an
+# argument, or counters that an earlier deferred block left as nodes. That is
+# read from the types, so the assertion is chosen at compile time.
+@inline _core_changes(c, xs...) = _anyarg(
+    c.ncon, c.nconaug, c.nobj, c.nnzg, c.nnzj, c.nnzh, c.y0, c.lcon, c.ucon, xs...,
+)
+@inline _same_core(::Val{false}, c::C, core) where {C} = core::C
+@inline _same_core(::Val{true}, c, core) = core
+
+# The family decision is a runtime call in dynamic storage. Calling it through
+# a barrier keeps inference from walking the merge code for an unknown block.
+@inline _merge_block_via(::Tuple, c, f, pars, dims, tag) = _merge_block(c, f, pars, dims, tag)
+Base.@nospecializeinfer _merge_block_via(
+    ::Vector{Any}, c, @nospecialize(f), @nospecialize(pars), @nospecialize(dims), @nospecialize(tag),
+) =
+    Base.inferencebarrier(_merge_block)(c, f, pars, dims, tag)::Union{Nothing, Tuple{Vector{Any}, Int, Int}}
+@inline _merge_obj_via(::Tuple, c, f, pars) = _merge_obj(c, f, pars)
+Base.@nospecializeinfer _merge_obj_via(::Vector{Any}, c, @nospecialize(f), @nospecialize(pars)) =
+    Base.inferencebarrier(_merge_obj)(c, f, pars)::Union{Nothing, Tuple{Vector{Any}, Int, Int}}
 
 _add_con(c, f, pars, dims, start, lcon, ucon, name, tag) =
-    _add_con_body(c, f, pars, dims, start, lcon, ucon, name, tag)
-@inline function _add_con_body(c, f, pars, dims, start, lcon, ucon, name, tag)
-    nitr = length(pars)
+    _add_con_body(c, f, pars, length(pars), dims, start, lcon, ucon, name, tag)
+@inline function _add_con_body(c, f, pars, nitr, dims, start, lcon, ucon, name, tag)
     o = c.ncon
     ncon = c.ncon + nitr
 
     # the family decision first: the bound vectors below are grown in place,
     # so nothing may be appended before it has succeeded
-    m = _merge_block(c, f, pars, dims, tag)
+    m = _merge_block_via(c.cons, c, f, pars, dims, tag)
 
     y0 = _append_slot(c.backend, c.y0, start, nitr)
     lcon = _append_slot(c.backend, c.lcon, lcon, nitr)
@@ -2105,10 +2149,9 @@ end
 _constraint_dims(c::Constraint) = Base.size(c.itr)
 _constraint_dims(c::ConstraintAugmentation) = c.dims
 
-_add_con!(c, f, pars, dims, tag) = _add_aug_body(c, f, pars, dims, tag)
-@inline function _add_aug_body(c, f, pars, dims, tag)
+_add_con!(c, f, pars, dims, tag) = _add_aug_body(c, f, pars, length(pars), dims, tag)
+@inline function _add_aug_body(c, f, pars, nitr, dims, tag)
     oa = c.nconaug
-    nitr = length(pars)
     nconaug = c.nconaug + nitr
     con = ConstraintAugmentation(f, _add_time_iter(pars, c.backend), oa, dims, tag)
 
@@ -3272,7 +3315,7 @@ function Base.getproperty(core::E, name::Symbol) where {E <: Union{ExaCore, ExaM
     end
 end
 
-function _split_macro_args(exs)
+function _split_macro_args(@nospecialize(exs))   # a tuple type per call form otherwise
     parts = Any[]
     kwargs = Expr(:parameters)
     for ex in exs
