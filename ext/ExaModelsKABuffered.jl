@@ -510,7 +510,7 @@ end
 function _cons_buffered!(m, x, y)
     _sync_point_ka!(m.ext.backend, m, x)
     _cons_nln!(m.ext.backend, y, m.cons, x, m.θ)
-    _conaugs_fused!(m.ext.backend, y, m.ext.augplan, m.cons, x, m.θ)
+    _row_sums!(m.ext.backend, y, _RowValue(), m.ext.rowplan, m.cons, (x, m.θ))
     return y
 end
 

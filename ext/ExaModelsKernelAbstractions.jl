@@ -3,7 +3,7 @@ module ExaModelsKernelAbstractions
 import Adapt
 import ExaModels: ExaModels, NLPModels
 import ExaModels: _LongTuple
-import KernelAbstractions: KernelAbstractions, @kernel, @index, @Const, @groupreduce, @localmem, @synchronize, synchronize, CPU
+import KernelAbstractions: KernelAbstractions, @kernel, @index, @Const, @localmem, @synchronize, synchronize, CPU
 import PrecompileTools
 
 function getitr(gen::UnitRange{Int64})
@@ -26,7 +26,7 @@ struct KAExtension{T, VT <: AbstractVector{T}, H, VI1, VI2, B, GP, AP, OP}
     gptr::VI2
     prodhelper::H
     gplan::GP        # segmented reduction of the gradient buffer
-    augplan::AP      # fused evaluation of augmented constraint rows
+    rowplan::AP      # constraint rows that several terms add to
     objplan::OP      # fused evaluation of the objective
 end
 
@@ -41,14 +41,9 @@ function ExaModels.build_extension(
     _grad_structure!(T, c.backend, c.obj, gsparsity)
 
     if !isempty(gsparsity)
-        ExaModels.sort!(gsparsity; lt = ExaModels._first_lt)
+        ExaModels.sort!(gsparsity; lt = ExaModels._slot_lt)
     end
     gptr = ExaModels.getptr(c.backend, gsparsity; cmp = ExaModels._first_ne)
-
-    # the target row of every augmentation term, for the fused plan
-    conaugsparsity = similar(c.x0, Tuple{Int, Int}, c.nconaug)
-    _conaug_structure!(T, c.backend, c.cons, conaugsparsity)
-    augrows = Int[first(t) for t in Array(conaugsparsity)]
 
     if prod
         # c.nnzj / c.nnzh / c.ncon contain only SIMD contributions; oracle
@@ -162,32 +157,9 @@ function ExaModels.build_extension(
         gptr,
         prodhelper,
         _seg_plan(c.backend, c.x0, gptr),
-        _aug_plan(c.backend, c.x0, c.cons, augrows),
+        _row_plan(c.backend, c.x0, c.cons),
         _obj_plan(c.x0, c.obj),
     )
-end
-
-_conaug_structure!(T, backend, ::Tuple{}, sparsity) = nothing
-function _conaug_structure!(T, backend, (con, cons...), sparsity)
-    _conaug_structure!(T, backend, cons, sparsity)
-    return con isa ExaModels.ConstraintAugmentation && !isempty(con.itr) &&
-        kers(backend)(sparsity, con.f, con.itr, con.oa, con.dims; ndrange = length(con.itr))
-end
-# From 33 blocks on, the `_LongTuple` methods walk the block tuple by loop
-# (one dynamic call per block) instead of by recursion, which inference stops
-# specializing at that length; same order, same per-block work (see nlp.jl).
-function _conaug_structure!(T, backend, cons::_LongTuple, sparsity)
-    blocks = Any[cons...]
-    for i in length(blocks):-1:1
-        con = blocks[i]
-        con isa ExaModels.ConstraintAugmentation && !isempty(con.itr) &&
-            kers(backend)(sparsity, con.f, con.itr, con.oa, con.dims; ndrange = length(con.itr))
-    end
-    return nothing
-end
-@kernel function kers(sparsity, @Const(f), @Const(itr), @Const(oa), @Const(dims))
-    I = @index(Global)
-    @inbounds sparsity[oa + I] = (ExaModels.offset0(f, itr, I, dims), oa + I)
 end
 
 _grad_structure!(T, backend, ::Tuple{}, gsparsity) = nothing
@@ -285,14 +257,14 @@ function ExaModels.cons_nln!(
     ) where {T, VT, E <: KAExtension}
     _ska(m) === nothing || return _cons_buffered!(m, x, y)
     _cons_nln!(m.ext.backend, y, m.cons, x, m.θ)
-    _conaugs_fused!(m.ext.backend, y, m.ext.augplan, m.cons, x, m.θ)
+    _row_sums!(m.ext.backend, y, _RowValue(), m.ext.rowplan, m.cons, (x, m.θ))
     return y
 end
 _cons_nln!(backend, y, ::Tuple{}, x, θ) = nothing
 function _cons_nln!(backend, y, (con, cons...), x, θ)
     _cons_nln!(backend, y, cons, x, θ)
     return if con isa ExaModels.Constraint && !isempty(con.itr)
-        kerf(backend)(y, con.f, con.itr, x, θ; ndrange = length(con.itr))
+        kerf(backend)(y, con.f, con.itr, x, θ, ExaModels._constraint_dims(con); ndrange = length(con.itr))
     end
 end
 function _cons_nln!(backend, y, cons::_LongTuple, x, θ)
@@ -300,7 +272,7 @@ function _cons_nln!(backend, y, cons::_LongTuple, x, θ)
     for i in length(blocks):-1:1
         con = blocks[i]
         if con isa ExaModels.Constraint && !isempty(con.itr)
-            kerf(backend)(y, con.f, con.itr, x, θ; ndrange = length(con.itr))
+            kerf(backend)(y, con.f, con.itr, x, θ, ExaModels._constraint_dims(con); ndrange = length(con.itr))
         end
     end
     return nothing
@@ -386,7 +358,7 @@ function ExaModels.jprod_nln!(
         Jv::AbstractVector,
     ) where {T, VT, N <: NamedTuple, E <: KAExtension{T, VT, N}}
     fill!(Jv, zero(eltype(Jv)))
-    _jprod_fused!(m.ext.backend, Jv, m.ext.augplan, m.cons, x, m.θ, v)
+    _jprod_fused!(m.ext.backend, Jv, m.ext.rowplan, m.cons, x, m.θ, v)
     return Jv
 end
 function ExaModels.jtprod_nln!(
@@ -625,10 +597,8 @@ end
     )
 end
 
-@kernel function kerf(y, @Const(f), @Const(itr), @Const(x), @Const(θ))
-    I = @index(Global)
-    @inbounds y[ExaModels.offset0(f, itr, I)] = f(itr[I], x, θ)
-end
+@kernel kerf(y, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(dims)) =
+    ExaModels._con_row!(y, f, itr, x, θ, dims, @index(Global))
 
 @kernel function kergetptr(cmp, bitarray, @Const(array))
     I = @index(Global)
@@ -780,7 +750,7 @@ function ExaModels.cons_nln!(
         y::AbstractVector,
     ) where {T, VT, E <: KAExtension}
     _cons_nln!(m.ext.backend, y, m.cons, x, m.θ)
-    _conaugs_fused!(m.ext.backend, y, m.ext.augplan, m.cons, x, m.θ)
+    _row_sums!(m.ext.backend, y, _RowValue(), m.ext.rowplan, m.cons, (x, m.θ))
     backend = m.ext.backend
     for (i, oracle) in enumerate(m.oracles)
         cache = m.oracle_caches[i]
@@ -969,7 +939,7 @@ function ExaModels.jprod_nln!(
     ) where {T, VT, N <: NamedTuple, E <: KAExtension{T, VT, N}}
     fill!(Jv, zero(eltype(Jv)))
     # SIMD symbolic part: directional derivatives, without forming the Jacobian
-    _jprod_fused!(m.ext.backend, Jv, m.ext.augplan, m.cons, x, m.θ, v)
+    _jprod_fused!(m.ext.backend, Jv, m.ext.rowplan, m.cons, x, m.θ, v)
     backend = m.ext.backend
     for (i, oracle) in enumerate(m.oracles)
         cache = m.oracle_caches[i]
