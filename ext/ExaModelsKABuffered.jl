@@ -294,7 +294,7 @@ end
 # a merged objective's gradient offsets live in its elements
 function _lamgrad1!(backend, y, obj, x, θ, w)
     isempty(obj.itr) && return nothing
-    return kerg(backend)(y, obj.f, obj.itr, x, θ, w; ndrange = length(obj.itr))
+    return _launch_terms(kerg, backend, length(obj.itr), y, obj.f, obj.itr, x, θ, w)
 end
 function _lamgrad1!(backend, y, obj::ExaModels.Objective{F, I}, x, θ, w) where
     {F, I <: AbstractVector{<:ExaModels.MergedRow}}
@@ -518,12 +518,12 @@ function _grad_buffered!(m, x, y)
     backend = m.ext.backend
     ska = m.ska
     _sync_point_ka!(backend, m, x)
-    fill!(ska.stage_ext, zero(eltype(ska.stage_ext)))
+    _zero!(ska.stage_ext)
     _stagej_ka!(backend, m.subexprs, ska, 1, x, m.θ)
-    fill!(ska.y_ext, zero(eltype(ska.y_ext)))
+    _zero!(ska.y_ext)
     gradbuffer = m.ext.gradbuffer
     if !isempty(gradbuffer)
-        fill!(gradbuffer, zero(eltype(gradbuffer)))
+        _zero!(gradbuffer)
         _grad!(backend, gradbuffer, m.objs, x, m.θ)
         _run!(backend, ska.grad_scatter, ska.y_ext, gradbuffer)
     end
@@ -536,7 +536,7 @@ end
 
 # Stage Jacobians resolved to x-columns; assumes stage_ext is filled.
 function _resolve_ka!(backend, ska)
-    fill!(ska.res, zero(eltype(ska.res)))
+    _zero!(ska.res)
     for i in eachindex(ska.res_copy)   # oldest-first
         _run!(backend, ska.res_copy[i], ska.res, ska.stage_ext)
         _run!(backend, ska.res_prod[i], ska.res, ska.stage_ext, ska.res)
@@ -548,12 +548,12 @@ function _jac_buffered!(m, x, y)
     backend = m.ext.backend
     ska = m.ska
     _sync_point_ka!(backend, m, x)
-    fill!(ska.stage_ext, zero(eltype(ska.stage_ext)))
+    _zero!(ska.stage_ext)
     _stagej_ka!(backend, m.subexprs, ska, 1, x, m.θ)
     _resolve_ka!(backend, ska)
-    fill!(ska.cons_ext, zero(eltype(ska.cons_ext)))
+    _zero!(ska.cons_ext)
     _jac_coord!(backend, ska.cons_ext, m.cons, x, m.θ)
-    fill!(y, zero(eltype(y)))
+    _zero!(y)
     _run!(backend, ska.jac_copy, y, ska.cons_ext)
     _run!(backend, ska.jac_prod, y, ska.cons_ext, ska.res)
     return y
@@ -606,7 +606,7 @@ function _hprod_buffered!(m, x, yv, v, Hv, obj_weight)
     backend = m.ext.backend
     ska = m.ska
     _hess_buffered!(m, x, yv, ska.hess_vals, obj_weight)
-    fill!(Hv, zero(eltype(Hv)))
+    _zero!(Hv)
     _run!(backend, ska.hprod, Hv, ska.hess_vals, v)
     KernelAbstractions.synchronize(backend)
     return Hv
@@ -641,29 +641,29 @@ function _hess_buffered!(m, x, yv, hess, obj_weight)
     backend = m.ext.backend
     ska = m.ska
     _sync_point_ka!(backend, m, x)
-    fill!(ska.stage_ext, zero(eltype(ska.stage_ext)))
+    _zero!(ska.stage_ext)
     _stagej_ka!(backend, m.subexprs, ska, 1, x, m.θ)
     if !_seg_isempty(ska.rank1)
         _resolve_ka!(backend, ska)
     end
     # λ seeds
-    fill!(ska.abuf, zero(eltype(ska.abuf)))
+    _zero!(ska.abuf)
     gradbuffer = m.ext.gradbuffer
     if !isempty(gradbuffer)
-        fill!(gradbuffer, zero(eltype(gradbuffer)))
+        _zero!(gradbuffer)
         _lamgrad!(backend, gradbuffer, m.objs, x, m.θ, obj_weight)
         _run!(backend, ska.lam_obj, ska.abuf, gradbuffer)
     end
     if yv !== nothing
-        fill!(ska.cons_ext, zero(eltype(ska.cons_ext)))
+        _zero!(ska.cons_ext)
         _lamjac!(backend, ska.cons_ext, m.cons, x, m.θ, yv)
         _run!(backend, ska.lam_con, ska.abuf, ska.cons_ext)
     end
     # extended-space entries + μ seeds from the consumer segment
-    fill!(ska.abuf2, zero(eltype(ska.abuf2)))
-    fill!(ska.hess_ext, zero(eltype(ska.hess_ext)))
-    fill!(ska.C, zero(eltype(ska.C)))
-    fill!(hess, zero(eltype(hess)))
+    _zero!(ska.abuf2)
+    _zero!(ska.hess_ext)
+    _zero!(ska.C)
+    _zero!(hess)
     _obj_hess_coord!(backend, ska.hess_ext, m.objs, x, m.θ, obj_weight)
     yv === nothing || _con_hess_coord!(backend, ska.hess_ext, m.cons, x, m.θ, yv)
     _run!(backend, ska.mu_cons, ska.abuf2, ska.hess_ext)

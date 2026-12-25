@@ -47,6 +47,27 @@ function shared_rows(backend)
     return ExaModel(c; prod = true)
 end
 
+# blocks of `n` terms: on `CPU()`, smaller than a chunk, or ending in a partial chunk
+function chunked(backend, n)
+    T = ExaModels.default_T(backend)
+    c = ExaCore(T; backend, concrete = Val(true))
+    c, x = add_var(c, n + 1; start = T[0.1 + 0.01 * i for i in 1:(n + 1)])
+    c, _ = add_obj(c, sin(x[i]) * x[i + 1] for i in 1:n)
+    c, _ = add_con(c, cos(x[i]) * x[i + 1]^2 for i in 1:n)
+    return ExaModel(c)
+end
+
+# the chunks of the kernels of `ExaModelsKernelAbstractions` cover each term once, in order
+function test_chunks()
+    ext = Base.get_extension(ExaModels, :ExaModelsKernelAbstractions)
+    ext === nothing && return
+    @testset "chunks of terms" begin
+        for n in 1:300, K in (Val(1), 1, 3, 128)
+            @test reduce(vcat, [collect(ext._terms(g, K, n)) for g in 1:ext._nchunks(n, K)]) == 1:n
+        end
+    end
+end
+
 rel(a, b) = maximum(abs.(a .- b) ./ (1 .+ abs.(b)); init = 0.0)
 
 # Jacobian and Hessian as sparse matrices
@@ -66,6 +87,7 @@ function matrices(m, x, y)
 end
 
 function runtests()
+    test_chunks()
     ref = model(nothing)
     x = ref.meta.x0 .+ 0.01 .* sin.(1:ref.meta.nvar)
     y = cos.(1:ref.meta.ncon)
@@ -113,6 +135,13 @@ function runtests()
         @test rel(Array(cons(sm, dev(lx))), cons(sr, lx)) < tol
         @test rel(Array(jprod(sm, dev(lx), dev(lv))), jprod(sr, lx, lv)) < tol
         @test rel(Array(jtprod(sm, dev(lx), dev(sw))), jtprod(sr, lx, sw)) < tol
+        for n in (1, 7, 1000, 2 * 8 * 128 * Threads.nthreads() + 5)
+            km, kr = chunked(backend, n), chunked(nothing, n)
+            kx, ky = kr.meta.x0, cos.(1:kr.meta.ncon)
+            @test rel(Array(grad(km, dev(kx))), grad(kr, kx)) < tol
+            @test rel(Array(jac_coord(km, dev(kx))), jac_coord(kr, kx)) < tol
+            @test rel(Array(hess_coord(km, dev(kx), dev(ky))), hess_coord(kr, kx, ky)) < tol
+        end
     end
 end
 

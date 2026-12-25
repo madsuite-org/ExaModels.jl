@@ -19,6 +19,39 @@ function ExaModels.getptr(backend, array; cmp = !=)
     return ExaModels.findall(identity, bitarray)
 end
 
+# On `CPU()`, PoCL runs a work-group as a loop over its work-items and vectorizes that loop,
+# which makes the derivative kernels (gathers through index arrays, scatters, calls to
+# `sin`/`cos`) slower than scalar code, while a work-group of one work-item costs about 30 ns.
+# So on `CPU()` each work-item evaluates a contiguous chunk of terms, in work-groups of one, with
+# at least 8 chunks per thread; elsewhere each work-item evaluates one term.
+_chunk(backend, n) = Val(1)
+_chunk(::CPU, n) = clamp(cld(n, 8 * Threads.nthreads()), 1, 128)
+_nchunks(n, ::Val{1}) = n
+_nchunks(n, K::Int) = cld(n, K)
+@inline _terms(g, ::Val{1}, n) = g:g
+@inline _terms(g, K::Int, n) = ((g - 1) * K + 1):min(g * K, n)
+_termkernel(kernel, backend) = kernel(backend)
+_termkernel(kernel, backend::CPU) = kernel(backend, 1)
+
+# launch `kernel` over the `n` terms of a block; `kernel` takes the chunk size and `n` last
+function _launch_terms(kernel, backend, n, args...)
+    K = _chunk(backend, n)
+    return _termkernel(kernel, backend)(args..., K, n; ndrange = _nchunks(n, K))
+end
+
+# zero an output array. `fill!` on an `Array` runs on one thread, and costs as much as the
+# Hessian kernels on 16 threads for large models.
+_zero!(a) = fill!(a, zero(eltype(a)))
+function _zero!(a::Array{T}) where {T <: Number}
+    length(a) < 1 << 14 && return fill!(a, zero(T))
+    kerzero(CPU())(a, zero(T); ndrange = length(a))
+    return a
+end
+@kernel function kerzero(a, v)
+    I = @index(Global)
+    @inbounds a[I] = v
+end
+
 struct KAExtension{T, VT <: AbstractVector{T}, H, VI1, VI2, B, GP, AP, OP}
     backend::B
     gradbuffer::VT
@@ -314,9 +347,9 @@ function ExaModels.grad!(
     _ska(m) === nothing || return _grad_buffered!(m, x, y)
     gradbuffer = m.ext.gradbuffer
 
-    fill!(y, zero(eltype(y)))
+    _zero!(y)
     if !isempty(gradbuffer)
-        fill!(gradbuffer, zero(eltype(gradbuffer)))
+        _zero!(gradbuffer)
         _grad!(m.ext.backend, m.ext.gradbuffer, m.objs, x, m.θ)
         _seg_reduce!(m.ext.backend, y, _Gather(), m.ext.gplan, m.ext.gsparsity, gradbuffer, nothing)
     end
@@ -342,7 +375,7 @@ function ExaModels.jac_coord!(
         y::V,
     ) where {T, VT, E <: KAExtension, V <: AbstractVector}
     _ska(m) === nothing || return _jac_buffered!(m, x, y)
-    fill!(y, zero(eltype(y)))
+    _zero!(y)
     _jac_coord!(m.ext.backend, y, m.cons, x, m.θ)
     return y
 end
@@ -385,7 +418,7 @@ function ExaModels.jprod_nln!(
         v::AbstractVector,
         Jv::AbstractVector,
     ) where {T, VT, N <: NamedTuple, E <: KAExtension{T, VT, N}}
-    fill!(Jv, zero(eltype(Jv)))
+    _zero!(Jv)
     _jprod_fused!(m.ext.backend, Jv, m.ext.augplan, m.cons, x, m.θ, v)
     return Jv
 end
@@ -395,8 +428,8 @@ function ExaModels.jtprod_nln!(
         v::AbstractVector,
         Jtv::AbstractVector,
     ) where {T, VT, N <: NamedTuple, E <: KAExtension{T, VT, N}}
-    fill!(Jtv, zero(eltype(Jtv)))
-    fill!(m.ext.prodhelper.jacbuffer, zero(eltype(Jtv)))
+    _zero!(Jtv)
+    _zero!(m.ext.prodhelper.jacbuffer)
     _jac_coord!(m.ext.backend, m.ext.prodhelper.jacbuffer, m.cons, x, m.θ)
     _seg_reduce!(m.ext.backend, Jtv, _ColSpmv(), m.ext.prodhelper.jacplanj, m.ext.prodhelper.jacsparsityj, m.ext.prodhelper.jacbuffer, v)
     return Jtv
@@ -413,8 +446,8 @@ function ExaModels.hprod!(
         error("Prodhelper is not defined. Use ExaModels(c; prod=true) to use hprod!")
     end
 
-    fill!(Hv, zero(eltype(Hv)))
-    fill!(m.ext.prodhelper.hessbuffer, zero(eltype(Hv)))
+    _zero!(Hv)
+    _zero!(m.ext.prodhelper.hessbuffer)
 
     _obj_hess_coord!(m.ext.backend, m.ext.prodhelper.hessbuffer, m.objs, x, m.θ, T(obj_weight))
     _con_hess_coord!(m.ext.backend, m.ext.prodhelper.hessbuffer, m.cons, x, m.θ, y)
@@ -434,8 +467,8 @@ function ExaModels.hprod!(
         error("Prodhelper is not defined. Use ExaModels(c; prod=true) to use hprod!")
     end
 
-    fill!(Hv, zero(eltype(Hv)))
-    fill!(m.ext.prodhelper.hessbuffer, zero(eltype(Hv)))
+    _zero!(Hv)
+    _zero!(m.ext.prodhelper.hessbuffer)
 
     _obj_hess_coord!(m.ext.backend, m.ext.prodhelper.hessbuffer, m.objs, x, m.θ, T(obj_weight))
     _seg_reduce!(m.ext.backend, Hv, _RowSpmv(), m.ext.prodhelper.hessplani, m.ext.prodhelper.hesssparsityi, m.ext.prodhelper.hessbuffer, v)
@@ -451,7 +484,7 @@ function ExaModels.hess_coord!(
         obj_weight = one(T),
     ) where {T, VT, E <: KAExtension}
     _ska(m) === nothing || return _hess_buffered!(m, x, nothing, hess, T(obj_weight))
-    fill!(hess, zero(eltype(hess)))
+    _zero!(hess)
     _obj_hess_coord!(m.ext.backend, hess, m.objs, x, m.θ, T(obj_weight))
     return hess
 end
@@ -464,7 +497,7 @@ function ExaModels.hess_coord!(
         obj_weight = one(T),
     ) where {T, VT, E <: KAExtension}
     _ska(m) === nothing || return _hess_buffered!(m, x, y, hess, T(obj_weight))
-    fill!(hess, zero(eltype(hess)))
+    _zero!(hess)
     _obj_hess_coord!(m.ext.backend, hess, m.objs, x, m.θ, T(obj_weight))
     _con_hess_coord!(m.ext.backend, hess, m.cons, x, m.θ, y)
     return hess
@@ -504,7 +537,7 @@ function ExaModels.sgradient!(
     ) where {B <: KernelAbstractions.Backend}
 
     return if !isempty(f.itr)
-        kerg(backend)(y, f.f, f.itr, x, θ, adj; ndrange = length(f.itr))
+        _launch_terms(kerg, backend, length(f.itr), y, f.f, f.itr, x, θ, adj)
     end
 end
 
@@ -518,7 +551,7 @@ function ExaModels.sjacobian!(
         adj,
     ) where {B <: KernelAbstractions.Backend}
     return if !isempty(f.itr)
-        kerj(backend)(y1, y2, f.f, f.itr, x, θ, adj, ExaModels._constraint_dims(f); ndrange = length(f.itr))
+        _launch_terms(kerj, backend, length(f.itr), y1, y2, f.f, f.itr, x, θ, adj, ExaModels._constraint_dims(f))
     end
 end
 
@@ -533,7 +566,7 @@ function ExaModels.shessian!(
         adj2,
     ) where {B <: KernelAbstractions.Backend}
     return if !isempty(f.itr)
-        kerh(backend)(y1, y2, f.f, f.itr, x, θ, adj, adj2; ndrange = length(f.itr))
+        _launch_terms(kerh, backend, length(f.itr), y1, y2, f.f, f.itr, x, θ, adj, adj2)
     end
 end
 
@@ -548,7 +581,7 @@ function ExaModels.shessian!(
         adj2,
     ) where {B <: KernelAbstractions.Backend, V <: AbstractVector}
     return if !isempty(f.itr)
-        kerh2(backend)(y1, y2, f.f, f.itr, x, θ, adj, adj2, ExaModels._constraint_dims(f); ndrange = length(f.itr))
+        _launch_terms(kerh2, backend, length(f.itr), y1, y2, f.f, f.itr, x, θ, adj, adj2, ExaModels._constraint_dims(f))
     end
 end
 
@@ -560,19 +593,22 @@ end
         @Const(x),
         @Const(θ),
         @Const(adj1),
-        @Const(adj2)
+        @Const(adj2),
+        K,
+        n
     )
-    I = @index(Global)
-    @inbounds ExaModels.hrpass0(
-        f(itr[I], ExaModels.SecondAdjointNodeSource(x), θ),
-        f.comp2,
-        y1,
-        y2,
-        ExaModels.offset2(f, I),
-        0,
-        adj1,
-        adj2,
-    )
+    for I in _terms(@index(Global), K, n)
+        @inbounds ExaModels.hrpass0(
+            f(itr[I], ExaModels.SecondAdjointNodeSource(x), θ),
+            f.comp2,
+            y1,
+            y2,
+            ExaModels.offset2(f, I),
+            0,
+            adj1,
+            adj2,
+        )
+    end
 end
 
 @kernel function kerh2(
@@ -584,45 +620,50 @@ end
         @Const(θ),
         @Const(adjs1),
         @Const(adj2),
-        @Const(dims)
+        @Const(dims),
+        K,
+        n
     )
-    I = @index(Global)
-    @inbounds ExaModels.hrpass0(
-        f(itr[I], ExaModels.SecondAdjointNodeSource(x), θ),
-        f.comp2,
-        y1,
-        y2,
-        ExaModels.offset2(f, I),
-        0,
-        adjs1[ExaModels.offset0(f, itr, I, dims)],
-        adj2,
-    )
+    for I in _terms(@index(Global), K, n)
+        @inbounds ExaModels.hrpass0(
+            f(itr[I], ExaModels.SecondAdjointNodeSource(x), θ),
+            f.comp2,
+            y1,
+            y2,
+            ExaModels.offset2(f, I),
+            0,
+            adjs1[ExaModels.offset0(f, itr, I, dims)],
+            adj2,
+        )
+    end
 end
 
-@kernel function kerj(y1, y2, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj), @Const(dims))
-    I = @index(Global)
-    @inbounds ExaModels.jrpass(
-        f(itr[I], ExaModels.AdjointNodeSource(x), θ),
-        f.comp1,
-        ExaModels.offset0(f, itr, I, dims),
-        y1,
-        y2,
-        ExaModels.offset1(f, I),
-        0,
-        adj,
-    )
+@kernel function kerj(y1, y2, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj), @Const(dims), K, n)
+    for I in _terms(@index(Global), K, n)
+        @inbounds ExaModels.jrpass(
+            f(itr[I], ExaModels.AdjointNodeSource(x), θ),
+            f.comp1,
+            ExaModels.offset0(f, itr, I, dims),
+            y1,
+            y2,
+            ExaModels.offset1(f, I),
+            0,
+            adj,
+        )
+    end
 end
 
-@kernel function kerg(y, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj))
-    I = @index(Global)
-    @inbounds ExaModels.grpass(
-        f(itr[I], ExaModels.AdjointNodeSource(x), θ),
-        f.comp1,
-        y,
-        ExaModels.offset1(f, I),
-        0,
-        adj,
-    )
+@kernel function kerg(y, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj), K, n)
+    for I in _terms(@index(Global), K, n)
+        @inbounds ExaModels.grpass(
+            f(itr[I], ExaModels.AdjointNodeSource(x), θ),
+            f.comp1,
+            y,
+            ExaModels.offset1(f, I),
+            0,
+            adj,
+        )
+    end
 end
 
 @kernel function kerf(y, @Const(f), @Const(itr), @Const(x), @Const(θ))
@@ -698,9 +739,9 @@ function ExaModels.grad!(
         y::V,
     ) where {T, VT, E <: KAExtension, V <: AbstractVector}
     gradbuffer = m.ext.gradbuffer
-    fill!(y, zero(eltype(y)))
+    _zero!(y)
     if !isempty(gradbuffer)
-        fill!(gradbuffer, zero(eltype(gradbuffer)))
+        _zero!(gradbuffer)
         _grad!(m.ext.backend, m.ext.gradbuffer, m.objs, x, m.θ)
         _seg_reduce!(m.ext.backend, y, _Gather(), m.ext.gplan, m.ext.gsparsity, gradbuffer, nothing)
     end
@@ -806,7 +847,7 @@ function ExaModels.jac_coord!(
         x::V,
         jac::V,
     ) where {T, VT, E <: KAExtension, V <: AbstractVector}
-    fill!(jac, zero(eltype(jac)))
+    _zero!(jac)
     # SIMD part: GPU-accelerated.
     _jac_coord!(m.ext.backend, jac, m.cons, x, m.θ)
     backend = m.ext.backend
@@ -848,7 +889,7 @@ function ExaModels.hess_coord!(
         hess::AbstractVector;
         obj_weight = one(T),
     ) where {T, VT, E <: KAExtension}
-    fill!(hess, zero(eltype(hess)))
+    _zero!(hess)
     _obj_hess_coord!(m.ext.backend, hess, m.objs, x, m.θ, T(obj_weight))
     backend = m.ext.backend
     for (i, oracle) in enumerate(m.scalar_oracles)
@@ -866,7 +907,7 @@ function ExaModels.hess_coord!(
         hess::AbstractVector;
         obj_weight = one(T),
     ) where {T, VT, E <: KAExtension}
-    fill!(hess, zero(eltype(hess)))
+    _zero!(hess)
     _obj_hess_coord!(m.ext.backend, hess, m.objs, x, m.θ, T(obj_weight))
     _con_hess_coord!(m.ext.backend, hess, m.cons, x, m.θ, y)
     backend = m.ext.backend
@@ -967,7 +1008,7 @@ function ExaModels.jprod_nln!(
         v::AbstractVector,
         Jv::AbstractVector,
     ) where {T, VT, N <: NamedTuple, E <: KAExtension{T, VT, N}}
-    fill!(Jv, zero(eltype(Jv)))
+    _zero!(Jv)
     # SIMD symbolic part: directional derivatives, without forming the Jacobian
     _jprod_fused!(m.ext.backend, Jv, m.ext.augplan, m.cons, x, m.θ, v)
     backend = m.ext.backend
@@ -998,7 +1039,7 @@ function ExaModels.jprod_nln!(
             jac_cpu = ExaModels._to_cpu!(backend, cache.buf_nnzj, cache.cpu_nnzj)
             v_cpu = ExaModels._vec_to_cpu(oracle, backend, vin, cache.cpu_nvar)
             delta = m.work_ncon_cpu
-            fill!(delta, zero(eltype(delta)))
+            _zero!(delta)
             for k in 1:oracle.nnzj
                 delta[oracle.jac_rows[k] + off_c] += jac_cpu[k] * v_cpu[oracle.jac_cols[k]]
             end
@@ -1023,7 +1064,7 @@ function ExaModels.jprod_nln!(
             jac_cpu = ExaModels._to_cpu!(backend, cache.buf_nnzj, cache.cpu_nnzj)
             v_cpu = ExaModels._vec_to_cpu(ev, backend, vin_local, cache.cpu_nvar)
             delta = cache.cpu_ncon
-            fill!(delta, zero(eltype(delta)))
+            _zero!(delta)
             for k in 1:ev.nnzj
                 delta[ev.jac_rows[k]] += jac_cpu[k] * v_cpu[ev.jac_cols[k]]
             end
@@ -1040,8 +1081,8 @@ function ExaModels.jtprod_nln!(
         v::AbstractVector,
         Jtv::AbstractVector,
     ) where {T, VT, N <: NamedTuple, E <: KAExtension{T, VT, N}}
-    fill!(Jtv, zero(eltype(Jtv)))
-    fill!(m.ext.prodhelper.jacbuffer, zero(eltype(Jtv)))
+    _zero!(Jtv)
+    _zero!(m.ext.prodhelper.jacbuffer)
     _jac_coord!(m.ext.backend, m.ext.prodhelper.jacbuffer, m.cons, x, m.θ)
     let _n = length(m.ext.prodhelper.jacptrj) - 1
         _n > 0 && _seg_reduce!(m.ext.backend, Jtv, _ColSpmv(), m.ext.prodhelper.jacplanj, m.ext.prodhelper.jacsparsityj, m.ext.prodhelper.jacbuffer, v)
@@ -1073,7 +1114,7 @@ function ExaModels.jtprod_nln!(
             jac_cpu = ExaModels._to_cpu!(backend, cache.buf_nnzj, cache.cpu_nnzj)
             v_cpu = ExaModels._vec_to_cpu(oracle, backend, vin, m.work_ncon_cpu)
             delta = m.work_nvar_cpu
-            fill!(delta, zero(eltype(delta)))
+            _zero!(delta)
             for k in 1:oracle.nnzj
                 delta[oracle.jac_cols[k]] += jac_cpu[k] * v_cpu[oracle.jac_rows[k] + off_c]
             end
@@ -1098,7 +1139,7 @@ function ExaModels.jtprod_nln!(
             jac_cpu = ExaModels._to_cpu!(backend, cache.buf_nnzj, cache.cpu_nnzj)
             w_cpu = ExaModels._vec_to_cpu(ev, backend, w_local, cache.cpu_ncon)
             delta = cache.cpu_nvar
-            fill!(delta, zero(eltype(delta)))
+            _zero!(delta)
             for k in 1:ev.nnzj
                 delta[ev.jac_cols[k]] += jac_cpu[k] * w_cpu[ev.jac_rows[k]]
             end
@@ -1118,8 +1159,8 @@ function ExaModels.hprod!(
         Hv::AbstractVector;
         obj_weight = one(eltype(x)),
     ) where {T, VT, N <: NamedTuple, E <: KAExtension{T, VT, N}}
-    fill!(Hv, zero(eltype(Hv)))
-    fill!(m.ext.prodhelper.hessbuffer, zero(eltype(Hv)))
+    _zero!(Hv)
+    _zero!(m.ext.prodhelper.hessbuffer)
     _obj_hess_coord!(m.ext.backend, m.ext.prodhelper.hessbuffer, m.objs, x, m.θ, T(obj_weight))
     let _n = length(m.ext.prodhelper.hessptri) - 1
         _n > 0 && _seg_reduce!(m.ext.backend, Hv, _RowSpmv(), m.ext.prodhelper.hessplani, m.ext.prodhelper.hesssparsityi, m.ext.prodhelper.hessbuffer, v)
@@ -1149,8 +1190,8 @@ function ExaModels.hprod!(
         Hv::AbstractVector;
         obj_weight = one(eltype(x)),
     ) where {T, VT, N <: NamedTuple, E <: KAExtension{T, VT, N}}
-    fill!(Hv, zero(eltype(Hv)))
-    fill!(m.ext.prodhelper.hessbuffer, zero(eltype(Hv)))
+    _zero!(Hv)
+    _zero!(m.ext.prodhelper.hessbuffer)
     # SIMD symbolic part.
     _obj_hess_coord!(m.ext.backend, m.ext.prodhelper.hessbuffer, m.objs, x, m.θ, T(obj_weight))
     _con_hess_coord!(m.ext.backend, m.ext.prodhelper.hessbuffer, m.cons, x, m.θ, y)
@@ -1192,7 +1233,7 @@ function ExaModels.hprod!(
             hess_cpu = ExaModels._to_cpu!(backend, cache.buf_nnzh, cache.cpu_nnzh)
             v_cpu = ExaModels._vec_to_cpu(oracle, backend, vin, cache.cpu_nvar)
             delta = m.work_nvar_cpu
-            fill!(delta, zero(eltype(delta)))
+            _zero!(delta)
             for k in 1:oracle.nnzh
                 r, c_ = oracle.hess_rows[k], oracle.hess_cols[k]
                 delta[r] += hess_cpu[k] * v_cpu[c_]
@@ -1234,7 +1275,7 @@ function ExaModels.hprod!(
             # `cpu_nvar2` is a separate buffer from `cpu_nvar` (which `v_cpu`
             # may alias) so we can both read v_cpu and write the delta.
             delta = cache.cpu_nvar2
-            fill!(delta, zero(eltype(delta)))
+            _zero!(delta)
             for k in 1:ev.nnzh
                 r, c_ = ev.hess_rows[k], ev.hess_cols[k]
                 delta[r] += hess_cpu[k] * v_cpu[c_]
@@ -1251,7 +1292,7 @@ end
 
 ExaModels._compress_plan(backend::KernelAbstractions.Backend, x0, ptr) = _seg_plan(backend, x0, ptr)
 function ExaModels._compress!(V, buffer, ptr, sparsity, backend, plan)
-    fill!(V, zero(eltype(V)))
+    _zero!(V)
     return _seg_reduce_index!(backend, V, plan, sparsity, buffer)
 end
 
@@ -1283,47 +1324,51 @@ end
 # path needs no variant: kerf resolves the row through the 3-argument
 # offset0, which dispatches on the MergedRow iterator.)
 
-@kernel function kerj_m(y1, y2, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj))
-    I = @index(Global)
-    @inbounds begin
-        el = itr[I]
-        ExaModels.jrpass(
-            f(el, ExaModels.AdjointNodeSource(x), θ),
-            el.comp1, el.o0, y1, y2, el.o1, 0, adj,
-        )
+@kernel function kerj_m(y1, y2, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj), K, n)
+    for I in _terms(@index(Global), K, n)
+        @inbounds begin
+            el = itr[I]
+            ExaModels.jrpass(
+                f(el, ExaModels.AdjointNodeSource(x), θ),
+                el.comp1, el.o0, y1, y2, el.o1, 0, adj,
+            )
+        end
     end
 end
 
-@kernel function kerh_m(y1, y2, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj1), @Const(adj2))
-    I = @index(Global)
-    @inbounds begin
-        el = itr[I]
-        ExaModels.hrpass0(
-            f(el, ExaModels.SecondAdjointNodeSource(x), θ),
-            el.comp2, y1, y2, el.o2, 0, adj1, adj2,
-        )
+@kernel function kerh_m(y1, y2, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj1), @Const(adj2), K, n)
+    for I in _terms(@index(Global), K, n)
+        @inbounds begin
+            el = itr[I]
+            ExaModels.hrpass0(
+                f(el, ExaModels.SecondAdjointNodeSource(x), θ),
+                el.comp2, y1, y2, el.o2, 0, adj1, adj2,
+            )
+        end
     end
 end
 
-@kernel function kerh2_m(y1, y2, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adjs1), @Const(adj2))
-    I = @index(Global)
-    @inbounds begin
-        el = itr[I]
-        ExaModels.hrpass0(
-            f(el, ExaModels.SecondAdjointNodeSource(x), θ),
-            el.comp2, y1, y2, el.o2, 0, adjs1[el.o0], adj2,
-        )
+@kernel function kerh2_m(y1, y2, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adjs1), @Const(adj2), K, n)
+    for I in _terms(@index(Global), K, n)
+        @inbounds begin
+            el = itr[I]
+            ExaModels.hrpass0(
+                f(el, ExaModels.SecondAdjointNodeSource(x), θ),
+                el.comp2, y1, y2, el.o2, 0, adjs1[el.o0], adj2,
+            )
+        end
     end
 end
 
-@kernel function kerg_m(y, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj))
-    I = @index(Global)
-    @inbounds begin
-        el = itr[I]
-        ExaModels.grpass(
-            f(el, ExaModels.AdjointNodeSource(x), θ),
-            el.comp1, y, el.o1, 0, adj,
-        )
+@kernel function kerg_m(y, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj), K, n)
+    for I in _terms(@index(Global), K, n)
+        @inbounds begin
+            el = itr[I]
+            ExaModels.grpass(
+                f(el, ExaModels.AdjointNodeSource(x), θ),
+                el.comp1, y, el.o1, 0, adj,
+            )
+        end
     end
 end
 
@@ -1335,13 +1380,13 @@ const _MergedObj = ExaModels.Objective{F, I} where {F, I <: AbstractVector{<:Exa
 # is always scalar, so kerh_m covers it; kerh2_m stays constraint-only.
 function ExaModels.sgradient!(backend::B, y, f::_MergedObj, x, θ, adj) where {B <: KernelAbstractions.Backend}
     return if !isempty(f.itr)
-        kerg_m(backend)(y, f.f, f.itr, x, θ, adj; ndrange = length(f.itr))
+        _launch_terms(kerg_m, backend, length(f.itr), y, f.f, f.itr, x, θ, adj)
     end
 end
 
 function ExaModels.shessian!(backend::B, y1, y2, f::_MergedObj, x, θ, adj, adj2) where {B <: KernelAbstractions.Backend}
     return if !isempty(f.itr)
-        kerh_m(backend)(y1, y2, f.f, f.itr, x, θ, adj, adj2; ndrange = length(f.itr))
+        _launch_terms(kerh_m, backend, length(f.itr), y1, y2, f.f, f.itr, x, θ, adj, adj2)
     end
 end
 # resolves the ambiguity with the generic vector-adjoint method; an objective's
@@ -1351,19 +1396,19 @@ ExaModels.shessian!(backend::B, y1, y2, f::_MergedObj, x, θ, adj::V, adj2) wher
 
 function ExaModels.sjacobian!(backend::B, y1, y2, f::_MergedCon, x, θ, adj) where {B <: KernelAbstractions.Backend}
     return if !isempty(f.itr)
-        kerj_m(backend)(y1, y2, f.f, f.itr, x, θ, adj; ndrange = length(f.itr))
+        _launch_terms(kerj_m, backend, length(f.itr), y1, y2, f.f, f.itr, x, θ, adj)
     end
 end
 
 function ExaModels.shessian!(backend::B, y1, y2, f::_MergedCon, x, θ, adj, adj2) where {B <: KernelAbstractions.Backend}
     return if !isempty(f.itr)
-        kerh_m(backend)(y1, y2, f.f, f.itr, x, θ, adj, adj2; ndrange = length(f.itr))
+        _launch_terms(kerh_m, backend, length(f.itr), y1, y2, f.f, f.itr, x, θ, adj, adj2)
     end
 end
 
 function ExaModels.shessian!(backend::B, y1, y2, f::_MergedCon, x, θ, adj::V, adj2) where {B <: KernelAbstractions.Backend, V <: AbstractVector}
     return if !isempty(f.itr)
-        kerh2_m(backend)(y1, y2, f.f, f.itr, x, θ, adj, adj2; ndrange = length(f.itr))
+        _launch_terms(kerh2_m, backend, length(f.itr), y1, y2, f.f, f.itr, x, θ, adj, adj2)
     end
 end
 
