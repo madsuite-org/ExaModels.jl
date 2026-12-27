@@ -386,10 +386,6 @@ end
 # nothing in src/, and each user handle keeps its own tag.
 @inline _same_tag(a, b) = typeof(a) === typeof(b)
 
-@inline _family_tree(f::SIMDFunction) = _pair_second(f.f)
-@inline _pair_second(p::Pair) = p.second
-@inline _pair_second(t) = t
-
 # ── family membership: dispatch on the stored representative's type ─────────
 
 # same representative type (tree type) and same data eltype: a type-level
@@ -663,6 +659,15 @@ struct CompView{V}
     base::Int
 end
 @inline (c::CompView)(n) = @inbounds c.v[c.base + n]
+Adapt.adapt_structure(to, c::CompView) = CompView(Adapt.adapt(to, c.v), c.base)
+# a segment's view of the layout's compressors, or the family's `SpreadMap` over the
+# segment's rows (the layout holds one without a row count)
+@inline _segcomp(s, c::CompView, base, j, rows) = CompView(c.v, base)
+@inline _segcomp(s, c::SpreadMap, base, j, rows) = typeof(c)((@inbounds s.offs[j]) - rows)
+_complen(c::Compressor) = length(c.inner)
+_complen(::LocalMap) = 0
+_flatcomps(cv, ::Compressor, comps) = CompView(cv(Int[x for c in comps for x in c.inner]), 0)
+_flatcomps(cv, m::LocalMap, comps) = _spread(m, 0)
 
 """
     DeviceSegItr{T, D}
@@ -676,8 +681,8 @@ assembles the `MergedRow` on the fly, with views into the flat vectors, so a
 row costs its element and nothing else on the device.
 """
 struct DeviceSegItr{
-        T, D, VI <: AbstractVector{Int}, VT <: AbstractVector{T}, VD <: AbstractVector{D},
-    } <: AbstractVector{MergedRow{T, SegView{VI}, SegView{VT}, D, CompView{VI}, CompView{VI}}}
+        T, D, VI <: AbstractVector{Int}, VT <: AbstractVector{T}, VD <: AbstractVector{D}, C1, C2,
+    } <: AbstractVector{MergedRow{T, SegView{VI}, SegView{VT}, D, C1, C2}}
     seg_o0::VI
     seg_o1::VI
     seg_o2::VI
@@ -685,8 +690,8 @@ struct DeviceSegItr{
     seg_o2step::VI
     iv::VI                      # K Integer leaves per segment
     fv::VT                      # S Float leaves per segment
-    comp1::VI                   # N1 compressor entries per segment
-    comp2::VI                   # N2 compressor entries per segment
+    comp1::C1                   # view of N1 compressor entries per segment, or the family's `SpreadMap`
+    comp2::C2                   # view of N2 compressor entries per segment, or the family's `SpreadMap`
     offs::VI                    # cumulative row counts, one per segment
     d::VD                       # all segments' iterator elements, in order
     seg_dims::VI                # the segments' source shapes, concatenated (writers only)
@@ -720,14 +725,14 @@ end
         s.seg_o1[j] + s.seg_o1step[j] * (r - 1),
         s.seg_o2[j] + s.seg_o2step[j] * (r - 1),
         SegView(s.iv, (j - 1) * s.K), SegView(s.fv, (j - 1) * s.S), s.d[i],
-        CompView(s.comp1, (j - 1) * s.N1), CompView(s.comp2, (j - 1) * s.N2),
+        _segcomp(s, s.comp1, (j - 1) * s.N1, j, base), _segcomp(s, s.comp2, (j - 1) * s.N2, j, base),
     )
 end
 # kernels receive the device arrays through Adapt (KernelAbstractions adapts
 # every kernel argument); the Int fields pass through. The parameters are
 # written out so that an empty Float vector still names `T`.
 @inline function _devsegitr(::Type{T}, ::Type{D}, o0, o1, o2, s1, s2, iv, fv, c1, c2, offs, d, dims, dimptr, K, S, N1, N2, seglen, n) where {T, D}
-    return DeviceSegItr{T, D, typeof(o0), typeof(fv), typeof(d)}(
+    return DeviceSegItr{T, D, typeof(o0), typeof(fv), typeof(d), typeof(c1), typeof(c2)}(
         o0, o1, o2, s1, s2, iv, fv, c1, c2, offs, d, dims, dimptr, K, S, N1, N2, seglen, n,
     )
 end
@@ -762,14 +767,14 @@ function _materialize_mergeditr(backend, s::SegmentedItr{K, S, T, D}) where {K, 
     end
     dd = cv(d)   # may rewrite Float64 inside D (Metal): the layout takes its D from the device array
     fv = cv(T[x for seg in segs for x in seg.fv])
-    N1 = length(first(segs).comp1.inner)
-    N2 = length(first(segs).comp2.inner)
+    N1 = _complen(first(segs).comp1)
+    N2 = _complen(first(segs).comp2)
     return _devsegitr(
         eltype(fv), eltype(dd),
         cv(Int[seg.o0 for seg in segs]), cv(Int[seg.o1 for seg in segs]), cv(Int[seg.o2 for seg in segs]),
-        cv(Int[seg.o1step for seg in segs]), cv(Int[seg.o2step for seg in segs]),
+        cv(Int[_spread_step(seg.comp1, seg.o1step) for seg in segs]), cv(Int[_spread_step(seg.comp2, seg.o2step) for seg in segs]),
         cv(Int[x for seg in segs for x in seg.iv]), fv,
-        cv(Int[x for seg in segs for x in seg.comp1.inner]), cv(Int[x for seg in segs for x in seg.comp2.inner]),
+        _flatcomps(cv, first(segs).comp1, (seg.comp1 for seg in segs)), _flatcomps(cv, first(segs).comp2, (seg.comp2 for seg in segs)),
         cv(copy(s.offs)), dd,
         cv(Int[x for seg in segs for x in _dims_code(seg.dims)]), cv(cumsum(Int[1; [3 * length(seg.dims) for seg in segs]])),
         K, S, N1, N2, s.seglen, length(s),
@@ -777,12 +782,20 @@ function _materialize_mergeditr(backend, s::SegmentedItr{K, S, T, D}) where {K, 
 end
 _materialize_mergeditr(backend, m::MergedRows) = convert_array(m.rows, backend)
 
+# plain blocks: the spread form of a `LocalMap` (a merged block's rows carry theirs)
+_spread_block(b) = b
+_spread_block(b::Constraint) = Constraint(_spread(b.f, length(b.itr)), b.itr, b.offset, b.size, b.tag)
+_spread_block(b::Objective) = Objective(_spread(b.f, length(b.itr)), b.itr)
+_spread_block(b::ConstraintAugmentation) = ConstraintAugmentation(_spread(b.f, length(b.itr)), b.itr, b.oa, b.dims, b.tag)
+_spread_block(b::Constraint{F, I}) where {F, I <: AbstractVector{<:MergedRow}} = b
+_spread_block(b::Objective{F, I}) where {F, I <: AbstractVector{<:MergedRow}} = b
+
 _finalize_merged(c::ExaCore) = _finalize_merged2(c, c.backend)
 @inline _finalize_merged2(c::ExaCore, ::Nothing) = c
 @inline _finalize_merged2(c::ExaCore, backend) = _with_blocks(
     c, c.var, c.par,
-    map(b -> _materialize_block(backend, b), c.obj),
-    map(b -> _materialize_block(backend, b), c.cons),
+    map(b -> _spread_block(_materialize_block(backend, b)), c.obj),
+    map(b -> _spread_block(_materialize_block(backend, b)), c.cons),
     c.refs,
 )
 

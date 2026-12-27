@@ -563,16 +563,7 @@ end
         @Const(adj2)
     )
     I = @index(Global)
-    @inbounds ExaModels.hrpass0(
-        f(itr[I], ExaModels.SecondAdjointNodeSource(x), θ),
-        f.comp2,
-        y1,
-        y2,
-        ExaModels.offset2(f, I),
-        0,
-        adj1,
-        adj2,
-    )
+    @inbounds ExaModels.shessian!(y1, y2, f, itr[I], x, θ, f.comp2, ExaModels.offset2(f, I), adj1, adj2)
 end
 
 @kernel function kerh2(
@@ -587,42 +578,17 @@ end
         @Const(dims)
     )
     I = @index(Global)
-    @inbounds ExaModels.hrpass0(
-        f(itr[I], ExaModels.SecondAdjointNodeSource(x), θ),
-        f.comp2,
-        y1,
-        y2,
-        ExaModels.offset2(f, I),
-        0,
-        adjs1[ExaModels.offset0(f, itr, I, dims)],
-        adj2,
-    )
+    @inbounds ExaModels.shessian!(y1, y2, f, itr[I], x, θ, f.comp2, ExaModels.offset2(f, I), adjs1[ExaModels.offset0(f, itr, I, dims)], adj2)
 end
 
 @kernel function kerj(y1, y2, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj), @Const(dims))
     I = @index(Global)
-    @inbounds ExaModels.jrpass(
-        f(itr[I], ExaModels.AdjointNodeSource(x), θ),
-        f.comp1,
-        ExaModels.offset0(f, itr, I, dims),
-        y1,
-        y2,
-        ExaModels.offset1(f, I),
-        0,
-        adj,
-    )
+    @inbounds ExaModels.sjacobian!(y1, y2, f, itr[I], x, θ, f.comp1, ExaModels.offset0(f, itr, I, dims), ExaModels.offset1(f, I), adj)
 end
 
 @kernel function kerg(y, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adj))
     I = @index(Global)
-    @inbounds ExaModels.grpass(
-        f(itr[I], ExaModels.AdjointNodeSource(x), θ),
-        f.comp1,
-        y,
-        ExaModels.offset1(f, I),
-        0,
-        adj,
-    )
+    @inbounds ExaModels.sgradient!(y, f, itr[I], x, θ, f.comp1, ExaModels.offset1(f, I), adj)
 end
 
 @kernel function kerf(y, @Const(f), @Const(itr), @Const(x), @Const(θ))
@@ -1287,10 +1253,7 @@ end
     I = @index(Global)
     @inbounds begin
         el = itr[I]
-        ExaModels.jrpass(
-            f(el, ExaModels.AdjointNodeSource(x), θ),
-            el.comp1, el.o0, y1, y2, el.o1, 0, adj,
-        )
+        ExaModels.sjacobian!(y1, y2, f, el, x, θ, el.comp1, el.o0, el.o1, adj)
     end
 end
 
@@ -1298,10 +1261,7 @@ end
     I = @index(Global)
     @inbounds begin
         el = itr[I]
-        ExaModels.hrpass0(
-            f(el, ExaModels.SecondAdjointNodeSource(x), θ),
-            el.comp2, y1, y2, el.o2, 0, adj1, adj2,
-        )
+        ExaModels.shessian!(y1, y2, f, el, x, θ, el.comp2, el.o2, adj1, adj2)
     end
 end
 
@@ -1309,10 +1269,7 @@ end
     I = @index(Global)
     @inbounds begin
         el = itr[I]
-        ExaModels.hrpass0(
-            f(el, ExaModels.SecondAdjointNodeSource(x), θ),
-            el.comp2, y1, y2, el.o2, 0, adjs1[el.o0], adj2,
-        )
+        ExaModels.shessian!(y1, y2, f, el, x, θ, el.comp2, el.o2, adjs1[el.o0], adj2)
     end
 end
 
@@ -1320,10 +1277,7 @@ end
     I = @index(Global)
     @inbounds begin
         el = itr[I]
-        ExaModels.grpass(
-            f(el, ExaModels.AdjointNodeSource(x), θ),
-            el.comp1, y, el.o1, 0, adj,
-        )
+        ExaModels.sgradient!(y, f, el, x, θ, el.comp1, el.o1, adj)
     end
 end
 

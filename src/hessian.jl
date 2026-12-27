@@ -459,7 +459,7 @@ function shessian!(y1, y2, f, x, θ, adj1s::V, adj2) where {V<:AbstractVector}
     end
 end
 
-function shessian!(y1, y2, f, p, x, θ, comp, o2, adj1, adj2)
+@inline function shessian!(y1, y2, f, p, x, θ, comp, o2, adj1, adj2)
     graph = f(p, SecondAdjointNodeSource(x), θ)
     hrpass0(graph, comp, y1, y2, o2, 0, adj1, adj2)
 end

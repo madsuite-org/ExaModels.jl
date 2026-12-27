@@ -118,7 +118,7 @@ function sjacobian!(y1, y2, f, x, θ, adj)
     end
 end
 
-function sjacobian!(y1, y2, f, p, x, θ, comp, o0, o1, adj)
+@inline function sjacobian!(y1, y2, f, p, x, θ, comp, o0, o1, adj)
     graph = f(p, AdjointNodeSource(x), θ)
     jrpass(graph, comp, o0, y1, y2, o1, 0, adj)
 end

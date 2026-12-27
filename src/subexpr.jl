@@ -1403,8 +1403,7 @@ function _grad_structure_host!(::Type{T}, objs, gsp) where {T}
         f = obj.f
         for k in eachindex(obj.itr)
             p = obj.itr[k]
-            graph = f.f(p, AdjointNodeSource(NaNSource{T}()), NaNSource{T}())
-            grpass(graph, _comp1(f, p), gsp, offset1(obj, k), 0, T(NaN))
+            sgradient!(gsp, f.f, p, NaNSource{T}(), NaNSource{T}(), _comp1(f, p), offset1(obj, k), T(NaN))
         end
     end
     return gsp

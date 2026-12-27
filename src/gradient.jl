@@ -177,7 +177,7 @@ function sgradient!(y, f, x, θ, adj)
     return y
 end
 
-function sgradient!(y, f, p, x, θ, comp, o1, adj)
+@inline function sgradient!(y, f, p, x, θ, comp, o1, adj)
     graph = f(p, AdjointNodeSource(x), θ)
     grpass(graph, comp, y, o1, 0, adj)
     return y

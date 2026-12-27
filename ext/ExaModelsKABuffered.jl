@@ -266,16 +266,7 @@ end
 # first-order constraint pass with per-row adjoints (λ seeds from y)
 @kernel function kerjs(y1, @Const(f), @Const(itr), @Const(x), @Const(θ), @Const(adjs), @Const(dims))
     I = @index(Global)
-    @inbounds ExaModels.jrpass(
-        f(itr[I], ExaModels.AdjointNodeSource(x), θ),
-        f.comp1,
-        ExaModels.offset0(f, itr, I, dims),
-        y1,
-        nothing,
-        ExaModels.offset1(f, I),
-        0,
-        adjs[ExaModels.offset0(f, itr, I, dims)],
-    )
+    @inbounds ExaModels.sjacobian!(y1, nothing, f, itr[I], x, θ, f.comp1, ExaModels.offset0(f, itr, I, dims), ExaModels.offset1(f, I), adjs[ExaModels.offset0(f, itr, I, dims)])
 end
 
 _lamgrad!(backend, y, ::Tuple{}, x, θ, w) = nothing
@@ -337,16 +328,7 @@ end
     I = @index(Global)
     @inbounds begin
         el = itr[I]
-        ExaModels.jrpass(
-            f(el, ExaModels.AdjointNodeSource(x), θ),
-            el.comp1,
-            el.o0,
-            y1,
-            nothing,
-            el.o1,
-            0,
-            adjs[el.o0],
-        )
+        ExaModels.sjacobian!(y1, nothing, f, el, x, θ, el.comp1, el.o0, el.o1, adjs[el.o0])
     end
 end
 

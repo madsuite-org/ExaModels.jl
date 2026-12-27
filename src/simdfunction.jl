@@ -122,9 +122,12 @@ end
 Base.@nospecializeinfer function _simdfunction_dyn(::Type{T}, @nospecialize(f), o0, o1, o2) where {T}
     f isa Real && return _simdfunction(T, f, o0, o1, o2)
     f = replace_T(T, f)
+    m1, n1, m2, n2 = _local_maps(T, f)
+    m1 === nothing || m2 === nothing || return SIMDFunction(f, m1, m2, o0, o1, o2, n1, n2)
     d, t, mapping1, o1step, mapping2, o2step = @inline _probe(T, f)
     return SIMDFunction(
-        f, Compressor(Tuple(mapping1)), Compressor(Tuple(mapping2)), o0, o1, o2, o1step, o2step,
+        f, m1 === nothing ? Compressor(Tuple(mapping1)) : m1, Compressor(Tuple(mapping2)),
+        o0, o1, o2, o1step, o2step,
     )
 end
 
