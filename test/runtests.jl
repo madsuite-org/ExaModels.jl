@@ -32,6 +32,7 @@ include("PrettyPrintTest.jl")
 include("ConcreteModeTest.jl")
 include("MergeTest/MergeTest.jl")
 include("LongTupleTest/LongTupleTest.jl")
+include("GroupTest/GroupTest.jl")
 # include("OptimalControlTest/OptimalControlTest.jl")
 include("OracleTest/OracleTest.jl")
 include("SubexprTest/SubexprTest.jl")
@@ -81,6 +82,9 @@ include("ModeTest/ModeTest.jl")
 
     @info "Running Long Tuple Test"
     LongTupleTest.runtests()
+
+    @info "Running Group Test"
+    GroupTest.runtests()
 
     # @info "Running OptimalControl Test"
     # OptimalControlTest.runtests()
