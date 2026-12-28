@@ -877,7 +877,7 @@ function Base.show(io::IO, c::AbstractExaModel{T, VT}) where {T, VT}
 end
 
 """
-    ExaModel(core; prod = false, precompile = false, variable_bounds_analysis = true, constraint_bounds_analysis = true)
+    ExaModel(core; prod = false, precompile = false, group_constraints = true, variable_bounds_analysis = true, constraint_bounds_analysis = true)
 
 Returns an `ExaModel` object, which can be solved by nonlinear
 optimization solvers within `JuliaSmoothOptimizer` ecosystem, such as
@@ -887,6 +887,12 @@ With `precompile = true`, the callbacks are compiled before the model is returne
 first call a solver or a benchmark makes spends no time compiling. On the CPU nothing is
 evaluated. On a device kernels compile only when they launch, so each callback is evaluated
 once at the starting point (see [`precompile_callbacks`](@ref)).
+
+With `group_constraints = true`, constraint blocks over the same iterator whose terms have the
+same variables are evaluated together: what they have in common is computed once, and one
+Hessian is stored for all of them. The constraints keep their rows; the number and the order
+of the Hessian and Jacobian entries change. A core with concrete storage, buffered
+subexpressions or oracles is left as it is.
 
 `variable_bounds_analysis` and `constraint_bounds_analysis` are passed to
 `NLPModels.NLPModelMeta`. When `true` (the default), the model's meta holds the index sets
@@ -940,12 +946,13 @@ function ExaModel(
         precompile = false,
         variable_bounds_analysis::Bool = true,
         constraint_bounds_analysis::Bool = true,
+        group_constraints::Bool = true,
         kwargs...,
     ) where {T, VT, B, S, V, P, O, C, R}
     _recipe_check(c)
     m = _build_model(
         c, c.var, c.par, c.obj, c.cons, prod;
-        variable_bounds_analysis, constraint_bounds_analysis,
+        variable_bounds_analysis, constraint_bounds_analysis, group_constraints,
     )
     precompile && _compile_callbacks(m, prod)
     return m
@@ -956,12 +963,15 @@ end
 # inferable, so build behind `invokelatest`: `_model_from_core` is then compiled for the
 # concrete core only, and nothing here has a backedge to an abstractly inferred copy
 # that packages loaded later could invalidate.
-_build_model(c, ::Tuple, ::Tuple, ::Tuple, ::Tuple, prod; kwargs...) =
+_build_model(c, ::Tuple, ::Tuple, ::Tuple, ::Tuple, prod; group_constraints = true, kwargs...) =
     _model_from_core(c, prod; kwargs...)
 _build_model(c, var, par, obj, cons, prod; kwargs...) =
     Base.invokelatest(_model_from_dynamic_core, c, prod; kwargs...)
-_model_from_dynamic_core(c, prod; kwargs...) =
-    Base.invokelatest(_model_from_core, Base.invokelatest(_concretize, c), prod; kwargs...)
+function _model_from_dynamic_core(c, prod; group_constraints = true, kwargs...)
+    cc = Base.invokelatest(_concretize, c)
+    group_constraints && (cc = Base.invokelatest(_group_constraints, cc))
+    return Base.invokelatest(_model_from_core, cc, prod; kwargs...)
+end
 
 function _model_from_core(
         c::ExaCore{T},
@@ -1016,8 +1026,8 @@ function _model_from_core(
 end
 
 # Oracle path: always returns ExaModelWithOracle (type-stable for juliac --trim=safe).
-function ExaModel(c::ExaCore; prod = false, precompile = false, kwargs...)
-    _recipe_check(c)
+function ExaModel(c::ExaCore; prod = false, precompile = false, group_constraints::Bool = true, kwargs...)
+    _recipe_check(c)      # with oracles, constraints are not grouped
     m = _build_oracle_model(c, c.var, c.par, c.obj, c.cons; prod, kwargs...)
     precompile && _compile_callbacks(m, prod)
     return m
@@ -1078,9 +1088,10 @@ _instantiated_model(c, var, par, obj, cons, check, args; kwargs...) =
     Base.invokelatest(_instantiated_model_dynamic, c, check, args; kwargs...)
 # Each stage is called through `invokelatest` on the concrete value the previous one
 # returned, so no part of this is inferred for an abstract core.
-function _instantiated_model_dynamic(c, check, args; kwargs...)
+function _instantiated_model_dynamic(c, check, args; group_constraints = true, kwargs...)
     cc = Base.invokelatest(_concretize, c)
     ic = Base.invokelatest(instantiate, cc, args...)
+    group_constraints && isempty(ic.oracles) && isempty(ic.scalar_oracles) && (ic = Base.invokelatest(_group_constraints, ic))
     return Base.invokelatest(_instantiated_model_finish, check, ic; kwargs...)
 end
 _instantiated_model_finish(check, ic; kwargs...) =

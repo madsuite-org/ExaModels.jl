@@ -223,24 +223,24 @@ end
 _retype(::Node1{F}, a::A) where {F, A} = Node1{F, A}(a)
 _retype(::Node2{F}, a::A, b::B) where {F, A, B} = Node2{F, A, B}(a, b)
 
-# `nothing` when the outputs cannot be evaluated together: a node local.jl does not cover,
-# too many variables, or concrete storage (the search is not type stable)
-_multi_head(::Type{T}, cons, fs, c) where {T} = nothing
-Base.@nospecializeinfer function _multi_head(::Type{T}, ::Vector{Any}, @nospecialize(fs), c) where {T}
+# `nothing` when the outputs cannot be evaluated together: a node local.jl does not cover
+# or too many variables. Per output: a `SIMDFunction` that gives its row, its tree, and the
+# dimensions of its constraint. The offsets are left at zero.
+Base.@nospecializeinfer function _multi_head(::Type{T}, @nospecialize(rows), @nospecialize(terms), @nospecialize(dims)) where {T}
     vars = Any[]
-    maps = Any[_lmap!(vars, f.second) for f in fs]
+    maps = Any[_lmap!(vars, t) for t in terms]
     N = length(vars)
     (any(m -> m === missing, maps) || N == 0 || N > _LOCAL_HESSIAN_MAX) && return nothing
     s = Sharing(vars)
-    foreach(f -> _scount!(s, f.second), fs)
-    trees = map(f -> _srewrite!(s, f.second), fs)
-    f = map((q, con) -> SIMDFunction(q, nothing, nothing, offset0(con, 0), 0, 0, 0, 0), fs, c)
-    h = MultiHead(f, map(_constraint_dims, c), trees, Tuple(s.defs), Tuple(vars), LocalMap{N, Nothing}(), 0, 0, 0, 0)
+    foreach(t -> _scount!(s, t), terms)
+    trees = map(t -> _srewrite!(s, t), terms)
+    h = MultiHead(rows, dims, trees, Tuple(s.defs), Tuple(vars), LocalMap{N, Nothing}(), 0, 0, 0, 0)
     x = ntuple(_ -> T(NaN), N)
     g = _mgradients(h, Identity(), x, NaNSource{T}())
-    H = _mhessian(h, Identity(), x, NaNSource{T}(), map(_ -> T(NaN), f))
+    H = _mhessian(h, Identity(), x, NaNSource{T}(), map(_ -> T(NaN), rows))
     return _mset(h, 0, 0, sum(t -> count(v -> !(v isa _Z), t), g), count(v -> !(v isa _Z), H))
 end
+_row_function(f, o0) = SIMDFunction(f, nothing, nothing, o0, 0, 0, 0, 0)
 _mset(h::MultiHead, o...) = MultiHead(h.f, h.dims, h.trees, h.shared, h.index, h.map, o...)
 
 function _add_multi!(c::ExaCore{T}, probe::Tuple, itr, tag) where {T}
@@ -249,7 +249,9 @@ function _add_multi!(c::ExaCore{T}, probe::Tuple, itr, tag) where {T}
     )
     fs = map(p -> replace_T(T, p), probe)
     targets = map(p -> p.con, probe)
-    h = _multi_head(T, c.cons, fs, targets)
+    # the search is not type stable: not with concrete storage
+    h = c.cons isa Tuple ? nothing :
+        _multi_head(T, map((f, con) -> _row_function(f, offset0(con, 0)), fs, targets), map(last, fs), map(_constraint_dims, targets))
     if h === nothing      # one block per output
         out = map(fs, targets) do f, con
             sf = _block_simdfunction(c.cons, T, f, offset0(con, 0), c.nnzj, c.nnzh)
@@ -271,3 +273,110 @@ end
 # f(value, position) for every value: positions at, at + n, at + 2n, ...
 @inline _mspread(f, ::Tuple{}, at, n) = nothing
 @inline _mspread(f, v::Tuple, at, n) = (f(first(v), at); _mspread(f, Base.tail(v), at + n, n))
+
+# ── grouping blocks when the model is built ──────────────────────────────────
+# Constraint blocks over the same iterator whose terms have the same variables, such as the
+# flows and the thermal limits of a branch, become one block with several outputs. The rows
+# of the constraints stay where they are; the Jacobian and Hessian entries of the remaining
+# blocks move up, and those of the groups follow them.
+
+# a block that can be an output: its function, its term, its iterator, its dimensions
+_output(b, backend) = nothing
+_output(b::ConstraintAugmentation, backend) =
+    b.f.f isa Pair ? (; f = b.f, term = b.f.f.second, itr = b.itr, dims = b.dims) : nothing
+_output(b::Constraint, backend) = b.f.f isa Pair ? nothing : (; f = b.f, term = b.f.f, itr = b.itr, dims = b.size)
+_output(b::Constraint{F, I}, backend) where {F, I <: _MergedItr} = nothing
+function _output(b::Constraint{F, I}, backend) where {F, I <: SegmentedItr}
+    s = b.itr
+    length(s.segs) == 1 || return nothing      # already one kernel for many blocks
+    seg = s.segs[1]
+    f = _plain_function(b, seg)
+    return (; f, term = f.f, itr = convert_array(seg.itr, backend), dims = seg.dims)
+end
+_same_iterator(a, b) = a === b || (typeof(a) === typeof(b) && Base.size(a) == Base.size(b) && _host_array(a) == _host_array(b))
+_subset(a, b) = all(v -> any(w -> w === v, b), a)
+
+const _MAX_OUTPUTS = 8      # of a group: a bound on the registers of its kernel
+
+# the groups: numbers of their blocks, outputs, heads
+function _groups(::Type{T}, blocks, backend) where {T}
+    left = Tuple{Int, Any, Vector{Any}}[]
+    for i in reverse(eachindex(blocks))        # blocks are stored newest first
+        b = blocks[i]
+        _blocktag(b) === nothing || continue
+        q = _output(b, backend)
+        (q === nothing || q.f.o2step == 0 || !(q.itr isa AbstractArray) || isempty(q.itr)) && continue
+        vars = Any[]
+        _lmap!(vars, q.term) === missing || length(vars) > _LOCAL_HESSIAN_MAX || push!(left, (i, q, vars))
+    end
+    sort!(left; by = l -> length(l[3]), rev = true, alg = Base.Sort.MergeSort)      # stable
+    groups = Any[]
+    while length(left) > 1
+        l = popfirst!(left)
+        who = typeof(left)()
+        push!(who, l)
+        for m in left
+            length(who) < _MAX_OUTPUTS && _subset(m[3], l[3]) && _same_iterator(m[2].itr, l[2].itr) && push!(who, m)
+        end
+        length(who) > 1 || continue
+        sort!(who; by = first, rev = true)
+        rows = Tuple(_row_function(m[2].f.f isa Pair ? m[2].f.f : nothing, m[2].f.o0) for m in who)
+        h = _multi_head(T, rows, Tuple(m[2].term for m in who), Tuple(m[2].dims for m in who))
+        # worth it if the Hessian gets smaller
+        (h === nothing || h.o2step >= sum(m -> m[2].f.o2step, who)) && continue
+        push!(groups, (who, h))
+        filter!(m -> !any(w -> w[1] == m[1], who), left)
+    end
+    return groups
+end
+
+# offset `o` after the ranges (start, length) in `gone` are taken out
+_moved(o, gone) = o - sum(r -> r[1] < o ? r[2] : 0, gone; init = 0)
+_move(f::SIMDFunction, m1, m2) = SIMDFunction(f.f, f.comp1, f.comp2, f.o0, m1(f.o1), m2(f.o2), f.o1step, f.o2step)
+_move(s::SegmentedItr, m1, m2) = typeof(s)(
+    s.rep, map(g -> typeof(g)(g.itr, g.o0, m1(g.o1), m2(g.o2), g.iv, g.fv, g.comp1, g.comp2, g.o1step, g.o2step, g.dims), s.segs),
+    s.offs, s.seglen,
+)
+_move(s::MergedRows, m1, m2) = typeof(s)(
+    s.rep, map(r -> typeof(r)(r.o0, m1(r.o1), m2(r.o2), r.iv, r.fv, r.d, r.comp1, r.comp2), s.rows)
+)
+_move(itr, m1, m2) = itr
+_move(b::Objective, m1, m2, ma) = Objective(_move(b.f, identity, m2), _move(b.itr, identity, m2))
+_move(b::Constraint, m1, m2, ma) = Constraint(_move(b.f, m1, m2), _move(b.itr, m1, m2), b.offset, b.size, b.tag)
+_move(b::ConstraintAugmentation, m1, m2, ma) = ConstraintAugmentation(_move(b.f, m1, m2), b.itr, ma(b.oa), b.dims, b.tag)
+_move(b::MultiAugmentation, m1, m2, ma) =
+    MultiAugmentation(_mset(b.f, m1(b.f.o1), m2(b.f.o2), b.f.o1step, b.f.o2step), b.itr, ma(b.oa), b.tag)
+
+# not type stable; a core with concrete storage never comes here
+function _group_constraints(c::ExaCore{T}) where {T}
+    isempty(c.subexprs) || return c
+    blocks = Any[c.cons...]
+    groups = _groups(T, blocks, c.backend)
+    isempty(groups) && return c
+    gone1, gone2, gonea = (Tuple{Int, Int}[] for _ in 1:3)
+    out = blocks
+    for (who, _) in groups, (i, q, _) in who
+        n = length(q.itr)
+        push!(gone1, (q.f.o1, n * q.f.o1step))
+        push!(gone2, (q.f.o2, n * q.f.o2step))
+        b = blocks[i]
+        if b isa ConstraintAugmentation
+            push!(gonea, (b.oa, n))
+            out[i] = nothing
+        else            # its rows start from zero
+            out[i] = Constraint(_simdfunction(T, zero(T), q.f.o0, 0, 0), q.itr, q.f.o0, b.size, b.tag)
+        end
+    end
+    m1, m2, ma = map(g -> (o -> _moved(o, g)), (gone1, gone2, gonea))
+    out = Any[_move(b, m1, m2, ma) for b in out if b !== nothing]
+    nnzj, nnzh, nconaug = map((t, g) -> t - sum(last, g; init = 0), (c.nnzj, c.nnzh, c.nconaug), (gone1, gone2, gonea))
+    for (who, h) in groups
+        itr = who[1][2].itr
+        n = length(itr)
+        pushfirst!(out, MultiAugmentation(_mset(h, nnzj, nnzh, h.o1step, h.o2step), itr, nconaug, nothing))
+        nnzj += n * h.o1step
+        nnzh += n * h.o2step
+        nconaug += n * length(who)
+    end
+    return ExaCore(c; nnzj, nnzh, nconaug, obj = map(b -> _move(b, m1, m2, ma), Tuple(c.obj)), cons = Tuple(out))
+end
