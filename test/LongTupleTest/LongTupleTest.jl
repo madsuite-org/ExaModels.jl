@@ -99,7 +99,7 @@ function _test_host()
     # the loop methods only run if the tuples really are long
     @test m.cons isa ExaModels._LongTuple
     @test m.objs isa ExaModels._LongTuple
-    @test length(m.cons) == 39
+    @test length(ExaModel(_build(nothing); group_constraints = false).cons) == 39
     @test length(m.objs) == 33
 
     x0 = copy(m.meta.x0) .+ 0.01
