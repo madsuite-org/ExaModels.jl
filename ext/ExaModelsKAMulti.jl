@@ -22,7 +22,7 @@ end
 
 @kernel function kermf!(partial, @Const(h), @Const(itr), @Const(x), @Const(θ), @Const(poff), @Const(n))
     I = @index(Global)
-    ExaModels._mspread(ExaModels._mvalues(h.f, (@inbounds itr[I]), x, θ), poff + I, n) do v, at
+    ExaModels._mspread(ExaModels._mvalues(h, (@inbounds itr[I]), x, θ), poff + I, n) do v, at
         @inbounds partial[at] = v
     end
 end
