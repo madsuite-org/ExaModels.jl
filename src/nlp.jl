@@ -2087,6 +2087,7 @@ function add_con!(c::ExaCore{T}, gen::Base.Generator; tag = nothing) where {T}
     # Probe the generator: the result is a ConAugPair which carries the target
     # constraint alongside the index/expression pair.
     probe = gen.f(DataSource())
+    probe isa Tuple && return _add_multi!(c, probe, gen.iter, tag)
     probe isa ConAugPair || error(
         "add_con! two-argument form requires `constraint[idx] += expr` syntax " *
             "in the generator body"

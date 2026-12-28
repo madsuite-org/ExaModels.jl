@@ -170,18 +170,18 @@ end
 _conaug_structure!(T, backend, ::Tuple{}, sparsity) = nothing
 function _conaug_structure!(T, backend, (con, cons...), sparsity)
     _conaug_structure!(T, backend, cons, sparsity)
-    return con isa ExaModels.ConstraintAugmentation && !isempty(con.itr) &&
-        kers(backend)(sparsity, con.f, con.itr, con.oa, con.dims; ndrange = length(con.itr))
+    return _conaug_rows!(backend, sparsity, con)
 end
+_conaug_rows!(backend, sparsity, con) = nothing
+_conaug_rows!(backend, sparsity, con::ExaModels.ConstraintAugmentation) =
+    isempty(con.itr) ? nothing : kers(backend)(sparsity, con.f, con.itr, con.oa, con.dims; ndrange = length(con.itr))
 # From 33 blocks on, the `_LongTuple` methods walk the block tuple by loop
 # (one dynamic call per block) instead of by recursion, which inference stops
 # specializing at that length; same order, same per-block work (see nlp.jl).
 function _conaug_structure!(T, backend, cons::_LongTuple, sparsity)
     blocks = Any[cons...]
     for i in length(blocks):-1:1
-        con = blocks[i]
-        con isa ExaModels.ConstraintAugmentation && !isempty(con.itr) &&
-            kers(backend)(sparsity, con.f, con.itr, con.oa, con.dims; ndrange = length(con.itr))
+        _conaug_rows!(backend, sparsity, blocks[i])
     end
     return nothing
 end
@@ -1323,6 +1323,7 @@ end
 
 include("ExaModelsKASegmented.jl")
 include("ExaModelsKABuffered.jl")
+include("ExaModelsKAMulti.jl")
 
 # Host code only: the kernels of `CPU()` do not persist across sessions. `precompiled_launch`
 # is false where this backend cannot run in a package workload.
