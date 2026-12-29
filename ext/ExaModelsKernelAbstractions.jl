@@ -557,7 +557,15 @@ function _sjac_structure!(T, backend, rows, cols, f)
     src = ExaModels.OneSource{T}()
     return ExaModels.sjacobian!(backend, rows, cols, f, src, src, one(T))
 end
-function _shess_structure!(T, backend, rows, cols, f)
+_shess_structure!(T, backend, rows, cols, f) = _shess_structure!(T, backend, rows, cols, f, _comp2(f))
+_comp2(f) = f.f.comp2
+_comp2(::ExaModels.MultiAugmentation) = nothing
+# a `LocalMap` has every nonzero once
+function _shess_structure!(T, backend, rows, cols, f, _)
+    src = ExaModels.OneSource{T}()
+    return ExaModels.shessian!(backend, rows, cols, f, src, src, one(T), one(T))
+end
+function _shess_structure!(T, backend, rows, cols, f, ::ExaModels.Compressor)
     src = ExaModels.OneSource{T}()
     return if !isempty(f.itr) && !isempty(f.f.comp2.inner)
         kerh_structure(backend)(rows, cols, f.f, ExaModels.FirstTerms(f.f.comp2), f.itr, src, src, one(T); ndrange = length(f.itr))
