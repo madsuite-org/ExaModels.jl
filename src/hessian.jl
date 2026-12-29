@@ -518,6 +518,39 @@ end
     cnt
 end
 
+# the same for the list of ((row, column), index), which the products with the Hessian use on a GPU (prod = true)
+@inline function hdrpass(
+    t1::T1,
+    t2::T2,
+    comp::FirstTerms,
+    y1::V,
+    y2,
+    o2,
+    cnt,
+    adj,
+) where {T1<:SecondAdjointNodeVar,T2<:SecondAdjointNodeVar,I<:Tuple{Tuple{Int,Int},Int},V<:AbstractVector{I}}
+    k = comp(cnt += 1)
+    k == 0 && return cnt
+    i, j = t1.i, t2.i
+    @inbounds y1[o2+k] = ((max(i, j), min(i, j)), o2 + k)
+    cnt
+end
+@inline function hrpass(
+    t::T,
+    comp::FirstTerms,
+    y1::V,
+    y2,
+    o2,
+    cnt,
+    adj,
+    adj2,
+) where {T<:SecondAdjointNodeVar,I<:Tuple{Tuple{Int,Int},Int},V<:AbstractVector{I}}
+    k = comp(cnt += 1)
+    k == 0 && return cnt
+    @inbounds y1[o2+k] = ((t.i, t.i), o2 + k)
+    cnt
+end
+
 # ── cross terms of a binary node ──────────────────────────────────────────────
 # The cross term of `f(a, b)` adds adj * (∂a/∂u)(∂b/∂v) for every leaf u of `a`
 # and v of `b`. Visiting the pairs by recursion inlines one call per pair, so a
