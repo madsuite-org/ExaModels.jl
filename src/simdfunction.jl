@@ -82,16 +82,24 @@ function _ident_unique(v::Vector)
     return result
 end
 
+# the second-order tree, and the pair of index nodes of every contribution to the Hessian
+@inline function _inlined_hessian_probe(::Type{T}, f) where {T}
+    t = f(Identity(), SecondAdjointNodeSource(NaNSource{T}()), NaNSource{T}())
+    raw2 = Any[]
+    ExaModels.hrpass0(t, nothing, nothing, nothing, nothing, raw2, T(NaN), T(NaN))
+    return t, raw2
+end
+# compiled once per tree: the model build asks for the pairs again (`_share_hessian`)
+@noinline _hessian_probe(::Type{T}, f) where {T} = _inlined_hessian_probe(T, f)
+
 # The sparsity probe: walk the tree once for the gradient and once for the
 # Hessian, recording each derivative entry's identity, and compress repeats.
-@inline function _probe(::Type{T}, f) where {T}
+@inline function _probe(::Type{T}, f, hessian_probe::H = _inlined_hessian_probe) where {T, H}
     d = f(Identity(), AdjointNodeSource(NaNSource{T}()), NaNSource{T}())
     raw1 = Any[]
     ExaModels.grpass(d, nothing, nothing, nothing, raw1, T(NaN))
 
-    t = f(Identity(), SecondAdjointNodeSource(NaNSource{T}()), NaNSource{T}())
-    raw2 = Any[]
-    ExaModels.hrpass0(t, nothing, nothing, nothing, nothing, raw2, T(NaN), T(NaN))
+    t, raw2 = hessian_probe(T, f)
 
     unique1 = _ident_unique(raw1)
     mapping1 = Int[findfirst(y -> y === x, unique1) for x in raw1]
@@ -102,7 +110,7 @@ end
 
 function _simdfunction(::Type{T}, f, o0, o1, o2) where {T}
     f = replace_T(T, f)
-    d, t, mapping1, o1step, mapping2, o2step = _probe(T, f)
+    d, t, mapping1, o1step, mapping2, o2step = _probe(T, f, _hessian_probe)
     # the Compressor lengths as types, so the result infers (juliac --trim=safe)
     c1 = Compressor(ntuple(i -> mapping1[i], _gr_val(typeof(d))))
     c2 = Compressor(ntuple(i -> mapping2[i], _hr0_val(typeof(t))))

@@ -390,6 +390,41 @@ module ExaModelsCompilerTest
                 @test m2.meta.nvar == n
             end
 
+            # Constraints over one iterator share their Hessian entries. Which ones do is found
+            # when the library builds an instance, so that search is compiled with it.
+            @testset "constraints that share Hessian entries" begin
+                local lib, c, sz, br, core, n, ref, apart, m, x, y, s
+                function flows(c, n, br)
+                    @add_var(c, v, n; start = 1.1)
+                    @add_var(c, a, n; start = 0.2)
+                    @add_obj(c, (v[i] - 1.0)^2 + a[i]^2 for i in 1:n)
+                    @add_con(c, p, v[i]^2 for i in 1:n; lcon = -10.0, ucon = 10.0)
+                    @add_con(c, (b.g * v[b.f] * v[b.t] * cos(a[b.f] - a[b.t]))^2 for b in br; lcon = -Inf, ucon = 9.0)
+                    @add_con!(c, p[b.f] + b.g * v[b.f] * v[b.t] * cos(a[b.f] - a[b.t]) for b in br)
+                    @add_con!(c, p[b.t] + b.g * v[b.t] * v[b.f] * sin(a[b.t] - a[b.f]) for b in br)
+                    return c
+                end
+                table(n) = [(f = i, t = i % n + 1, g = 1.0 + 0.1i) for i in 1:n]
+                c, sz, br = ExaCore(; concrete = Val(true), nargs = Val(2))
+                core = flows(c, sz, br)
+                lib = compile_library(joinpath(OUT, "shared"), core, 4, table(4); INPROC...)
+                n = 6
+                ref = ExaModel(core, n, table(n))
+                apart = ExaModel(core, n, table(n); group_constraints = false)
+                @test ref.meta.nnzh < apart.meta.nnzh
+                m = CNLPLib.CNLPModel(CNLPLib.load(lib.libpath), n, table(n); prefix = lib.prefix)
+                @test m.meta.nnzh == ref.meta.nnzh
+                @test NLPModels.hess_structure(m) == NLPModels.hess_structure(ref)
+                x = collect(range(0.5, 1.5; length = 2n))
+                y = collect(range(-1.0, 1.0; length = ref.meta.ncon))
+                @test NLPModels.hess_coord(m, x, y) ≈ NLPModels.hess_coord(ref, x, y)
+                @test NLPModels.hess(m, x, y) ≈ NLPModels.hess(apart, x, y)
+                @test NLPModels.cons(m, x) ≈ NLPModels.cons(apart, x)
+                s = NLPModelsIpopt.ipopt(m; print_level = 0)
+                @test s.status == :first_order
+                @test s.objective ≈ NLPModelsIpopt.ipopt(apart; print_level = 0).objective
+            end
+
             @testset "the default — unbundled — is a single file, loadable everywhere" begin
                 # No `bundle` argument: this is what `compile_library` emits by
                 # default — one ~2 MB library rather than an 80 MB directory,

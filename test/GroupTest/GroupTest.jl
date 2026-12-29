@@ -106,8 +106,49 @@ function runtests()
                 @test same(values_of(m), ref)
             end
         end
+        # a recipe stores its blocks another way, but builds the same model
+        @testset "recipe and direct build, concrete = $concrete" for concrete in (Val(false), Val(true))
+            for backend in BACKENDS
+                a, b = model(; backend, concrete), model(; backend, concrete, recipe = true)
+                index(m) = (r = fill!(similar(m.meta.x0, Int, m.meta.nnzh), 0); c = copy(r); hess_structure!(m, r, c); (Array(r), Array(c)))
+                @test index(a) == index(b)
+            end
+        end
+        # the blocks stay separate, the type stays the same, and the entries are shared
+        @testset "concrete storage" begin
+            for backend in BACKENDS, recipe in (false, true)
+                a = model(; backend, recipe, concrete = Val(true), group_constraints = false)
+                m = model(; backend, recipe, concrete = Val(true))
+                @test typeof(m) === typeof(a)
+                @test grouped(m) == 0 && length(m.cons) == length(a.cons)
+                @test m.meta.nnzj == a.meta.nnzj
+                # ten pairs of the four variables of a branch
+                @test m.meta.nnzh <= apart.meta.nnzh - (4 * 9 + 2 * 10 - 10 - 10) * (N + 1)
+                @test same(values_of(m), ref) && same(values_of(a), ref)
+            end
+            c = ring(ExaCore(; concrete = Val(true)), branches())
+            @test (@inferred ExaModel(c)) isa ExaModel
+            # two segments of one family, which one kernel evaluates, never share an entry
+            c = ExaCore(; concrete = Val(true))
+            c, x = add_var(c, 9; start = 0.3)
+            c, _ = add_con(c, x[i]^3 for i in 1:4)
+            c, _ = add_con(c, x[i]^3 for i in 1:4)
+            @test length(c.cons) == 1
+            @test ExaModel(c).meta.nnzh == 8
+            c, _ = add_con(c, x[i]^4 * 2 for i in 1:4)
+            @test ExaModel(c).meta.nnzh == 8
+            # as many blocks as are walked by a loop
+            c = ExaCore(; concrete = Val(true))
+            c, x = add_var(c, 9; start = 0.3)
+            c, k = add_con(c, 40, 4)
+            for j in 1:40
+                c, _ = add_con!(c, k[j, i] + x[i]^2 * x[i + j % 2] for i in 1:4)
+            end
+            m, a = ExaModel(c), ExaModel(c; group_constraints = false)
+            @test m.meta.nnzh < a.meta.nnzh ÷ 10
+            @test same(values_of(ExaModel(c; prod = true)), values_of(ExaModel(c; prod = true, group_constraints = false)))
+        end
         @testset "left as it is" begin
-            @test grouped(model(; concrete = Val(true))) == 0
             # other data of the same type
             c = ExaCore()
             c, x = add_var(c, 9)

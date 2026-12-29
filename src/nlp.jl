@@ -891,8 +891,9 @@ once at the starting point (see [`precompile_callbacks`](@ref)).
 With `group_constraints = true`, constraint blocks over the same iterator whose terms have the
 same variables are evaluated together: what they have in common is computed once, and one
 Hessian is stored for all of them. The constraints keep their rows; the number and the order
-of the Hessian and Jacobian entries change. A core with concrete storage, buffered
-subexpressions or oracles is left as it is.
+of the Hessian and Jacobian entries change. With concrete storage the blocks stay separate, so
+that the type of the model does not depend on its data, and only share their Hessian entries. A
+core with buffered subexpressions or oracles is left as it is.
 
 `variable_bounds_analysis` and `constraint_bounds_analysis` are passed to
 `NLPModels.NLPModelMeta`. When `true` (the default), the model's meta holds the index sets
@@ -964,7 +965,7 @@ end
 # concrete core only, and nothing here has a backedge to an abstractly inferred copy
 # that packages loaded later could invalidate.
 _build_model(c, ::Tuple, ::Tuple, ::Tuple, ::Tuple, prod; group_constraints = true, kwargs...) =
-    _model_from_core(c, prod; kwargs...)
+    _model_from_core(group_constraints ? _share_hessian(c) : c, prod; kwargs...)
 _build_model(c, var, par, obj, cons, prod; kwargs...) =
     Base.invokelatest(_model_from_dynamic_core, c, prod; kwargs...)
 function _model_from_dynamic_core(c, prod; group_constraints = true, kwargs...)
@@ -1095,7 +1096,7 @@ function _instantiated_model_dynamic(c, check, args; group_constraints = true, k
     return Base.invokelatest(_instantiated_model_finish, check, ic; kwargs...)
 end
 _instantiated_model_finish(check, ic; kwargs...) =
-    ExaModel(_assert_instantiated(check, ic); kwargs...)
+    ExaModel(_assert_instantiated(check, ic); group_constraints = false, kwargs...)      # done before
 
 # One value per placeholder, checked against the arity the core recorded. Both
 # `Val`s are known statically, so a correct call compiles to nothing at all.

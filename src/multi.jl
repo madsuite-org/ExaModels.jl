@@ -347,7 +347,7 @@ _move(b::ConstraintAugmentation, m1, m2, ma) = ConstraintAugmentation(_move(b.f,
 _move(b::MultiAugmentation, m1, m2, ma) =
     MultiAugmentation(_mset(b.f, m1(b.f.o1), m2(b.f.o2), b.f.o1step, b.f.o2step), b.itr, ma(b.oa), b.tag)
 
-# not type stable; a core with concrete storage never comes here
+# not type stable; a core with concrete storage shares entries instead (below)
 function _group_constraints(c::ExaCore{T}) where {T}
     isempty(c.subexprs) || return c
     blocks = Any[c.cons...]
@@ -379,4 +379,200 @@ function _group_constraints(c::ExaCore{T}) where {T}
         nconaug += n * length(who)
     end
     return ExaCore(c; nnzj, nnzh, nconaug, obj = map(b -> _move(b, m1, m2, ma), Tuple(c.obj)), cons = Tuple(out))
+end
+
+# ── concrete storage: one Hessian for the terms over one iterator ────────────
+# The type of a model with concrete storage must follow from the types of its blocks
+# (`juliac --trim=safe`), but which variables two terms share depends on the values of their
+# indices. So the blocks stay as they are, in number and in type, and only numbers change:
+# the terms over one iterator store their Hessians in the same entries, those of the union
+# of their patterns. Each adds to them, as `hess_coord!` with a `Compressor` always does.
+# Everything here is compiled ahead of time with the model, so it has to infer. A recipe
+# stores its blocks unmerged (merge.jl) and must give the same entries in the same order, so
+# the terms are taken in the order they were added, and what goes together follows from them
+# and not from how they are stored.
+
+# a term of a constraint block: the block itself, or a segment of a family (merge.jl)
+struct HessianPart
+    block::Int
+    seg::Int
+    n::Int                  # elements
+    o2::Int
+    o2step::Int
+    pairs::Vector{Any}      # the two index nodes of every contribution to the Hessian, in order
+    itr::Any                # the elements, on the host
+    elements::Int           # number of these elements: parts with the same ones have the same
+    tree::Any               # type of the term, `nothing` for an augmentation
+end
+
+# number of contributions per element, `Val(0)` for a block that keeps its entries
+@inline _contributions(b) = Val(0)
+@inline _contributions(b::Union{Constraint, ConstraintAugmentation}) = _contributions(b.f.comp2, _blocktag(b), b.itr)
+@inline _contributions(b::Constraint{F}) where {F <: SIMDFunction{<:Pair}} = Val(0)     # rows can repeat
+@inline _contributions(b::Constraint{F, I}) where {F, I <: MergedRows} = Val(0)
+@inline _contributions(b::Constraint{F, I}) where {F <: SIMDFunction{<:Pair}, I <: MergedRows} = Val(0)
+@inline _contributions(c, tag, itr) = Val(0)
+@inline _contributions(::Compressor{NTuple{N, Int}}, ::Nothing, ::AbstractArray) where {N} = Val(N)
+@inline _contributions(::Compressor{Tuple{}}, ::Nothing, ::AbstractArray) = Val(0)
+
+_hessian_parts!(parts, ::Type{T}, b, k, ::Val{0}) where {T} = nothing
+function _hessian_parts!(parts, ::Type{T}, b, k, ::Val) where {T}
+    return _hessian_part!(parts, T, b.f, b.itr, k, 1, _tree_type(b))
+end
+function _hessian_parts!(parts, ::Type{T}, b::Constraint{F, I}, k, ::Val) where {T, F, I <: SegmentedItr}
+    for j in eachindex(b.itr.segs)
+        seg = b.itr.segs[j]
+        f = _plain_function(b, seg)
+        _hessian_part!(parts, T, f, seg.itr, k, j, typeof(f.f))
+    end
+    return nothing
+end
+_hessian_parts!(parts, ::Type{T}, b::Constraint{F, I}, k, ::Val{0}) where {T, F, I <: SegmentedItr} = nothing
+@inline _tree_type(b::Constraint) = typeof(b.f.f)
+@inline _tree_type(b) = nothing
+function _hessian_part!(parts, ::Type{T}, f, itr, k, j, tree) where {T}
+    (isempty(itr) || f.o2step == 0) && return nothing
+    e = _host_elements(itr)
+    part = HessianPart(k, j, length(itr), f.o2, f.o2step, _hessian_probe(T, f.f)[2], e, _elements_number(parts, e), tree)
+    at = length(parts) + 1
+    while at > 1 && parts[at - 1].o2 > part.o2      # in the order of their entries
+        at -= 1
+    end
+    insert!(parts, at, part)
+    return nothing
+end
+
+_host_elements(itr) = itr
+_host_elements(itr::Union{DenseArray, AbstractRange}) = _host_array(itr)
+# compiled once per type of iterator
+function _elements_number(parts, itr::I) where {I}
+    new = 1
+    for q in parts
+        other = q.itr
+        other isa I && _same_elements(itr, other) && return q.elements
+        new = max(new, q.elements + 1)
+    end
+    return new
+end
+_same_elements(a, b) = a === b
+function _same_elements(a::A, b::A) where {A <: Array}
+    a === b && return true
+    (isbitstype(eltype(A)) && Base.size(a) == Base.size(b)) || return false
+    for i in eachindex(a, b)
+        @inbounds a[i] === b[i] || return false
+    end
+    return true
+end
+
+# lead[p]: the first part that part p goes together with. Two constraints with one type of
+# term do not: they can be in one family, and a kernel runs all of a family at the same time.
+function _part_leads(parts)
+    lead = collect(eachindex(parts))
+    for p in eachindex(parts), l in 1:(p - 1)
+        (lead[p] == p && lead[l] == l && parts[l].elements == parts[p].elements) || continue
+        free = true
+        for q in l:(p - 1)
+            lead[q] == l && parts[p].tree !== nothing && parts[q].tree === parts[p].tree && (free = false)
+        end
+        free && (lead[p] = l)
+    end
+    return lead
+end
+
+# the block with its parts written to `slots` of the entries that start at `starts`
+_shared_block(b, k, parts, starts, steps, slots, ::Val{0}) = b
+function _shared_block(b, k, parts, starts, steps, slots, n::Val)
+    for p in eachindex(parts)
+        parts[p].block == k && steps[p] > 0 || continue
+        f = b.f
+        return _with_function(b, SIMDFunction(f.f, f.comp1, _compressor(slots[p], n), f.o0, f.o1, starts[p], f.o1step, steps[p]))
+    end
+    return b
+end
+function _shared_block(b::Constraint{F, I}, k, parts, starts, steps, slots, n::Val) where {F, I <: SegmentedItr}
+    s = b.itr
+    segs = copy(s.segs)
+    for p in eachindex(parts)
+        parts[p].block == k && steps[p] > 0 || continue
+        g = segs[parts[p].seg]
+        segs[parts[p].seg] = typeof(g)(
+            g.itr, g.o0, g.o1, starts[p], g.iv, g.fv, g.comp1, _compressor(slots[p], n), g.o1step, steps[p], g.dims,
+        )
+    end
+    return Constraint(b.f, typeof(s)(s.rep, segs, s.offs, s.seglen), b.offset, b.size, b.tag)
+end
+_shared_block(b::Constraint{F, I}, k, parts, starts, steps, slots, ::Val{0}) where {F, I <: SegmentedItr} = b
+@inline _compressor(slots, ::Val{N}) where {N} = Compressor(ntuple(i -> slots[i], Val(N)))
+_with_function(b::Constraint, f) = Constraint(f, b.itr, b.offset, b.size, b.tag)
+_with_function(b::ConstraintAugmentation, f) = ConstraintAugmentation(f, b.itr, b.oa, b.dims, b.tag)
+
+# the slots of the parts under `l`, and the number of entries; (i, j) and (j, i) are one
+function _shared_slots!(slots, parts, lead, l)
+    is, js = Any[], Any[]
+    for p in eachindex(parts)
+        lead[p] == l || continue
+        for q in parts[p].pairs
+            i, j = q::Tuple{Any, Any}
+            at = 0
+            for e in eachindex(is)
+                if (is[e] === i && js[e] === j) || (is[e] === j && js[e] === i)
+                    at = e
+                    break
+                end
+            end
+            if at == 0
+                push!(is, i)
+                push!(js, j)
+                at = length(is)
+            end
+            push!(slots[p], at)
+        end
+    end
+    return length(is)
+end
+
+function _share_hessian(c::ExaCore{T}) where {T}
+    c.subexprs isa Tuple{} || return c
+    numbers = ntuple(identity, Val(length(c.cons)))
+    parts = HessianPart[]
+    map((k, b) -> _hessian_parts!(parts, T, b, k, _contributions(b)), numbers, c.cons)
+    P, lead = length(parts), _part_leads(parts)
+    # per part: where its entries start, how many per element (0: as before), its slots
+    starts, steps, slots = zeros(Int, P), zeros(Int, P), Vector{Int}[Int[] for _ in 1:P]
+    gone = Tuple{Int, Int}[]
+    for l in 1:P
+        lead[l] == l || continue
+        before = 0
+        for p in l:P
+            lead[p] == l && (before += parts[p].o2step)
+        end
+        before > parts[l].o2step || continue        # alone
+        n = _shared_slots!(slots, parts, lead, l)
+        n < before || continue                      # nothing in common
+        for p in l:P
+            lead[p] == l || continue
+            steps[p] = n
+            push!(gone, (parts[p].o2, parts[p].n * parts[p].o2step))
+        end
+    end
+    isempty(gone) && return c
+    # the entries of the other blocks move up, and the shared ones follow them
+    nnzh = c.nnzh
+    for g in gone
+        nnzh -= g[2]
+    end
+    for l in 1:P
+        (lead[l] == l && steps[l] > 0) || continue
+        for p in l:P
+            lead[p] == l && (starts[p] = nnzh)
+        end
+        nnzh += parts[l].n * steps[l]
+    end
+    m2 = o -> _moved(o, gone)
+    obj = map(b -> _move(b, identity, m2, identity), c.obj)
+    cons = map(
+        (k, b) -> _shared_block(_move(b, identity, m2, identity), k, parts, starts, steps, slots, _contributions(b)),
+        numbers, c.cons,
+    )
+    return ExaCore(c; nnzh, obj, cons)
 end
