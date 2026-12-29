@@ -218,12 +218,12 @@ end
 _jac_structure!(T, backend, ::Tuple{}, rows, cols) = nothing
 function _jac_structure!(T, backend, (con, cons...), rows, cols)
     _jac_structure!(T, backend, cons, rows, cols)
-    return ExaModels.sjacobian!(backend, rows, cols, con, ExaModels.NaNSource{T}(), ExaModels.NaNSource{T}(), T(NaN))
+    return _sjac_structure!(T, backend, rows, cols, con)
 end
 function _jac_structure!(T, backend, cons::_LongTuple, rows, cols)
     blocks = Any[cons...]
     for i in length(blocks):-1:1
-        ExaModels.sjacobian!(backend, rows, cols, blocks[i], ExaModels.NaNSource{T}(), ExaModels.NaNSource{T}(), T(NaN))
+        _sjac_structure!(T, backend, rows, cols, blocks[i])
     end
     return nothing
 end
@@ -245,24 +245,24 @@ end
 _obj_hess_structure!(T, backend, ::Tuple{}, rows, cols) = nothing
 function _obj_hess_structure!(T, backend, (obj, objs...), rows, cols)
     _obj_hess_structure!(T, backend, objs, rows, cols)
-    return ExaModels.shessian!(backend, rows, cols, obj, ExaModels.NaNSource{T}(), ExaModels.NaNSource{T}(), T(NaN), T(NaN))
+    return _shess_structure!(T, backend, rows, cols, obj)
 end
 _con_hess_structure!(T, backend, ::Tuple{}, rows, cols) = nothing
 function _con_hess_structure!(T, backend, (con, cons...), rows, cols)
     _con_hess_structure!(T, backend, cons, rows, cols)
-    return ExaModels.shessian!(backend, rows, cols, con, ExaModels.NaNSource{T}(), ExaModels.NaNSource{T}(), T(NaN), T(NaN))
+    return _shess_structure!(T, backend, rows, cols, con)
 end
 function _obj_hess_structure!(T, backend, objs::_LongTuple, rows, cols)
     blocks = Any[objs...]
     for i in length(blocks):-1:1
-        ExaModels.shessian!(backend, rows, cols, blocks[i], ExaModels.NaNSource{T}(), ExaModels.NaNSource{T}(), T(NaN), T(NaN))
+        _shess_structure!(T, backend, rows, cols, blocks[i])
     end
     return nothing
 end
 function _con_hess_structure!(T, backend, cons::_LongTuple, rows, cols)
     blocks = Any[cons...]
     for i in length(blocks):-1:1
-        ExaModels.shessian!(backend, rows, cols, blocks[i], ExaModels.NaNSource{T}(), ExaModels.NaNSource{T}(), T(NaN), T(NaN))
+        _shess_structure!(T, backend, rows, cols, blocks[i])
     end
     return nothing
 end
@@ -550,6 +550,32 @@ function ExaModels.shessian!(
     return if !isempty(f.itr)
         kerh2(backend)(y1, y2, f.f, f.itr, x, θ, adj, adj2, ExaModels._constraint_dims(f); ndrange = length(f.itr))
     end
+end
+
+# the structure of one block
+function _sjac_structure!(T, backend, rows, cols, f)
+    src = ExaModels.OneSource{T}()
+    return ExaModels.sjacobian!(backend, rows, cols, f, src, src, one(T))
+end
+function _shess_structure!(T, backend, rows, cols, f)
+    src = ExaModels.OneSource{T}()
+    return if !isempty(f.itr) && !isempty(f.f.comp2.inner)
+        kerh_structure(backend)(rows, cols, f.f, ExaModels.FirstTerms(f.f.comp2), f.itr, src, src, one(T); ndrange = length(f.itr))
+    end
+end
+
+@kernel function kerh_structure(y1, y2, @Const(f), comp, @Const(itr), @Const(x), @Const(θ), @Const(adj))
+    I = @index(Global)
+    @inbounds ExaModels.hrpass0(
+        f(itr[I], ExaModels.SecondAdjointNodeSource(x), θ),
+        comp,
+        y1,
+        y2,
+        ExaModels.offset2(f, I),
+        0,
+        adj,
+        adj,
+    )
 end
 
 @kernel function kerh(
@@ -1287,6 +1313,12 @@ const _MergedObj = ExaModels.Objective{F, I} where {F, I <: AbstractVector{<:Exa
 # objectives: the gradient and Hessian passes (values and structure both go
 # through these two) read the element's o1/o2.  The objective Hessian weight
 # is always scalar, so kerh_m covers it; kerh2_m stays constraint-only.
+# every element has its own Compressor
+function _shess_structure!(T, backend, rows, cols, f::Union{_MergedObj, _MergedCon})
+    src = ExaModels.OneSource{T}()
+    return ExaModels.shessian!(backend, rows, cols, f, src, src, one(T), one(T))
+end
+
 function ExaModels.sgradient!(backend::B, y, f::_MergedObj, x, θ, adj) where {B <: KernelAbstractions.Backend}
     return if !isempty(f.itr)
         kerg_m(backend)(y, f.f, f.itr, x, θ, adj; ndrange = length(f.itr))

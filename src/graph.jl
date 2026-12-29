@@ -4,6 +4,13 @@ Base.getindex(::NaNSource{T}, i) where {T} = T(NaN)
 Base.eltype(::NaNSource{T}) where {T} = T
 Base.eltype(::Type{NaNSource{T}}) where {T} = T
 
+# The data/parameter source of the structure passes on a device: every read is one. The structure does not depend on the
+# values, but a kernel computes them, and `sin` and `cos` of NaN take their slow path.
+struct OneSource{T} end
+Base.getindex(::OneSource{T}, i) where {T} = one(T)
+Base.eltype(::OneSource{T}) where {T} = T
+Base.eltype(::Type{OneSource{T}}) where {T} = T
+
 # `@probe_twin @inline function pass(t, comp, ...) ... end` also defines the method
 # with `comp::Nothing` and without `@inline`. `_simdfunction` probes each new
 # block's sparsity by walking its tree once with `comp = nothing`; that probe is
