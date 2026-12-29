@@ -465,6 +465,59 @@ function shessian!(y1, y2, f, p, x, θ, comp, o2, adj1, adj2)
 end
 
 
+# ── structure with one write per nonzero ─────────────────────────────────────
+# A block has several times more second-order terms than nonzeros (90 and 16 for a power flow equation), and
+# all the terms of a nonzero write the same row and column. With `FirstTerms` for the Compressor only the first
+# of them writes: it maps the others to 0.
+struct FirstTerms{I}
+    inner::I
+end
+@inline (c::FirstTerms)(n) = @inbounds c.inner[n]
+FirstTerms(c::Compressor) = FirstTerms(_first_terms(c.inner))
+function _first_terms(t::NTuple{N, Int}) where {N}
+    seen = Set{Int}()
+    terms = zeros(Int, N)
+    for k in 1:N
+        t[k] in seen || (terms[k] = t[k])
+        push!(seen, t[k])
+    end
+    return NTuple{N, Int}(terms)
+end
+
+@inline function hdrpass(
+    t1::T1,
+    t2::T2,
+    comp::FirstTerms,
+    y1::V,
+    y2::V,
+    o2,
+    cnt,
+    adj,
+) where {T1<:SecondAdjointNodeVar,T2<:SecondAdjointNodeVar,I<:Integer,V<:AbstractVector{I}}
+    k = comp(cnt += 1)
+    k == 0 && return cnt
+    i, j = t1.i, t2.i
+    @inbounds y1[o2+k] = max(i, j)
+    @inbounds y2[o2+k] = min(i, j)
+    cnt
+end
+@inline function hrpass(
+    t::T,
+    comp::FirstTerms,
+    y1::V,
+    y2::V,
+    o2,
+    cnt,
+    adj,
+    adj2,
+) where {T<:SecondAdjointNodeVar,I<:Integer,V<:AbstractVector{I}}
+    k = comp(cnt += 1)
+    k == 0 && return cnt
+    @inbounds y1[o2+k] = t.i
+    @inbounds y2[o2+k] = t.i
+    cnt
+end
+
 # ── cross terms of a binary node ──────────────────────────────────────────────
 # The cross term of `f(a, b)` adds adj * (∂a/∂u)(∂b/∂v) for every leaf u of `a`
 # and v of `b`. Visiting the pairs by recursion inlines one call per pair, so a
